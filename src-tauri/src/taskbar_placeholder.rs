@@ -17,17 +17,19 @@ mod imp {
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex, Once};
+    use std::time::Duration;
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CopyIcon, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW,
         GetClassLongPtrW, GetMessageW, GetWindowLongPtrW, LoadImageW, PostMessageW,
-        PostQuitMessage, RegisterClassExW, SendMessageW, SetWindowLongPtrW, ShowWindow,
-        TranslateMessage, GCLP_HICON, GCLP_HICONSM, GWLP_USERDATA, HICON, ICON_BIG, ICON_SMALL,
-        IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MSG, SC_MAXIMIZE, SC_RESTORE, SW_SHOWMINNOACTIVE,
-        WM_APP, WM_CLOSE, WM_DESTROY, WM_GETICON, WM_NCDESTROY, WM_QUERYOPEN, WM_SETICON,
-        WM_SYSCOMMAND, WNDCLASSEXW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+        PostQuitMessage, RegisterClassExW, SendMessageTimeoutW, SendMessageW, SetWindowLongPtrW,
+        ShowWindow, TranslateMessage, GCLP_HICON, GCLP_HICONSM, GWLP_USERDATA, HICON, ICON_BIG,
+        ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MSG, SC_MAXIMIZE, SC_RESTORE,
+        SMTO_ABORTIFHUNG, SW_SHOWMINNOACTIVE, WM_APP, WM_CLOSE, WM_DESTROY, WM_GETICON,
+        WM_NCDESTROY, WM_QUERYOPEN, WM_SETICON, WM_SYSCOMMAND, WNDCLASSEXW, WS_EX_APPWINDOW,
+        WS_OVERLAPPEDWINDOW,
     };
 
     const CLASS_NAME: PCWSTR = w!("SpektrTaskbarPlaceholderWnd");
@@ -69,10 +71,19 @@ mod imp {
 
                 if source_hwnd != 0 {
                     let h = HWND(source_hwnd as *mut c_void);
-                    let raw_big =
-                        SendMessageW(h, WM_GETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(0))).0;
-                    let src_big = if raw_big != 0 {
-                        raw_big
+                    let mut raw_big: usize = 0;
+                    let ok_big = SendMessageTimeoutW(
+                        h,
+                        WM_GETICON,
+                        WPARAM(ICON_BIG as usize),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG,
+                        100,
+                        Some(&mut raw_big),
+                    )
+                    .0 != 0;
+                    let src_big = if ok_big && raw_big != 0 {
+                        raw_big as isize
                     } else {
                         GetClassLongPtrW(h, GCLP_HICON) as isize
                     };
@@ -82,10 +93,19 @@ mod imp {
                         }
                     }
 
-                    let raw_small =
-                        SendMessageW(h, WM_GETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(0))).0;
-                    let src_small = if raw_small != 0 {
-                        raw_small
+                    let mut raw_small: usize = 0;
+                    let ok_small = SendMessageTimeoutW(
+                        h,
+                        WM_GETICON,
+                        WPARAM(ICON_SMALL as usize),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG,
+                        100,
+                        Some(&mut raw_small),
+                    )
+                    .0 != 0;
+                    let src_small = if ok_small && raw_small != 0 {
+                        raw_small as isize
                     } else {
                         GetClassLongPtrW(h, GCLP_HICONSM) as isize
                     };
@@ -231,7 +251,7 @@ mod imp {
                     signal_ready(&ready_clone, true);
 
                     let mut msg = MSG::default();
-                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
@@ -243,8 +263,19 @@ mod imp {
 
             let (lock, cvar) = &*ready;
             let result = if let Ok(mut guard) = lock.lock() {
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
                 while guard.is_none() {
-                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let (g, timeout) = cvar
+                        .wait_timeout(guard, remaining)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = g;
+                    if timeout.timed_out() {
+                        break;
+                    }
                 }
                 guard.unwrap_or(false)
             } else {
@@ -348,14 +379,12 @@ mod imp {
                 PostQuitMessage(0);
                 return LRESULT(0);
             }
-            WM_NCDESTROY => {
-                if !ptr.is_null() {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                    let boxed = Box::from_raw(ptr);
-                    boxed.hwnd_slot.store(0, Ordering::SeqCst);
-                    destroy_icon_if_valid(boxed.icon_big);
-                    destroy_icon_if_valid(boxed.icon_small);
-                }
+            WM_NCDESTROY if !ptr.is_null() => {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let boxed = Box::from_raw(ptr);
+                boxed.hwnd_slot.store(0, Ordering::SeqCst);
+                destroy_icon_if_valid(boxed.icon_big);
+                destroy_icon_if_valid(boxed.icon_small);
             }
             _ => {}
         }

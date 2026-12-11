@@ -12,14 +12,19 @@ import {
   Wrench,
 } from "@phosphor-icons/react";
 import { useI18n } from "../i18n";
-import { formatDuration } from "../lib/format";
 import { APP_VERSION } from "../lib/version";
-import { NavTab, TelemetrySnapshot } from "../types/telemetry";
+import { NavTab } from "../types/telemetry";
 
 interface SidebarProps {
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
-  snapshot: TelemetrySnapshot | null;
+  processCount?: number;
+  listeningPortsCount?: number;
+  activeProfile: string;
+  profileManagedCount: number;
+  profileBoostedCount: number;
+  hostname: string | null;
+  uptimeText: string | null;
   onApplyProfile: (profile: "normal" | "eco" | "gaming") => void;
 }
 
@@ -35,10 +40,16 @@ interface NavItemDef {
 export const Sidebar: React.FC<SidebarProps> = React.memo(({
   activeTab,
   onSelectTab,
-  snapshot,
+  processCount,
+  listeningPortsCount,
+  activeProfile,
+  profileManagedCount,
+  profileBoostedCount,
+  hostname,
+  uptimeText,
   onApplyProfile,
 }) => {
-  const { t, language } = useI18n();
+  const { t } = useI18n();
   const navItems: NavItemDef[] = [
     {
       id: "overview",
@@ -53,7 +64,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
       icon: <ListTree className="w-4 h-4" />,
       accent: "var(--accent-ram)",
       accentSoft: "var(--accent-ram-soft)",
-      badge: snapshot?.system.processCount,
+      badge: processCount,
     },
     {
       id: "performance",
@@ -68,7 +79,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
       icon: <Network className="w-4 h-4" />,
       accent: "var(--accent-net)",
       accentSoft: "var(--accent-net-soft)",
-      badge: snapshot?.system.listeningPortsCount,
+      badge: listeningPortsCount,
     },
     {
       id: "tools",
@@ -78,8 +89,6 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
       accentSoft: "var(--accent-disk-soft)",
     },
   ];
-
-  const activeProfile = snapshot?.system.activeProfile ?? "normal";
 
   return (
     <aside
@@ -109,7 +118,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                   className="absolute inset-0 rounded-xl"
                   style={{
                     backgroundColor: item.accentSoft,
-                    border: `1px solid ${item.accent}33`,
+                    border: `1px solid color-mix(in srgb, ${item.accent} 22%, transparent)`,
                   }}
                 />
               )}
@@ -211,7 +220,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                       className="absolute inset-0 rounded-lg"
                       style={{
                         backgroundColor: "var(--bg-surface-active)",
-                        border: `1px solid ${p.color}44`,
+                        border: `1px solid color-mix(in srgb, ${p.color} 28%, transparent)`,
                       }}
                     />
                   )}
@@ -225,7 +234,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           </div>
 
           <AnimatePresence initial={false}>
-            {activeProfile !== "normal" && snapshot && (
+            {activeProfile !== "normal" && hostname != null && (
               <motion.div
                 key="profile-summary"
                 initial={{ height: 0, opacity: 0 }}
@@ -244,18 +253,17 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                   {activeProfile === "gaming" ? (
                     <span>
                       {t("sidebar.profile.boostedSummary", {
-                        boosted: snapshot.system.profileBoostedCount,
+                        boosted: profileBoostedCount,
                         throttled: Math.max(
                           0,
-                          snapshot.system.profileManagedCount -
-                            snapshot.system.profileBoostedCount
+                          profileManagedCount - profileBoostedCount
                         ),
                       })}
                     </span>
                   ) : (
                     <span>
                       {t("sidebar.profile.ecoSummary", {
-                        count: snapshot.system.profileManagedCount,
+                        count: profileManagedCount,
                       })}
                     </span>
                   )}
@@ -266,7 +274,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
         </div>
 
         {/* Host & Uptime compact footer */}
-        {snapshot && (
+        {hostname != null && (
           <div
             className="px-3 py-2 rounded-xl border text-[11px] flex flex-col gap-0.5"
             style={{
@@ -277,7 +285,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             <div className="flex items-center justify-between font-medium">
               <span className="flex items-center gap-1.5 truncate">
                 <Cpu className="w-3 h-3 opacity-70 shrink-0" />
-                <span className="truncate">{snapshot.system.hostname}</span>
+                <span className="truncate">{hostname}</span>
               </span>
               <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
             </div>
@@ -286,9 +294,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
               style={{ color: "var(--text-muted)" }}
             >
               <span className="truncate">
-                {t("app.uptime", {
-                  duration: formatDuration(snapshot.system.uptimeSeconds, language),
-                })}
+                {uptimeText ? t("app.uptime", { duration: uptimeText }) : ""}
               </span>
               <span className="font-semibold shrink-0">v{APP_VERSION}</span>
             </div>

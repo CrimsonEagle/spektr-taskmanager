@@ -1,5 +1,5 @@
-/// Pure-Rust 16x16 RGBA live CPU history chart renderer for the Windows system tray icon.
-/// Renders in < 10 µs with 1024 bytes output and zero disk I/O.
+//! Pure-Rust 16x16 RGBA live CPU history chart renderer for the Windows system tray icon.
+//! Renders in < 10 µs with 1024 bytes output and zero disk I/O.
 
 pub fn quantize_cpu_bar(cpu_percent: f32) -> u8 {
     let clamped = cpu_percent.clamp(0.0, 100.0);

@@ -64,13 +64,21 @@ const INSPECTOR_WIDTH = 410;
 const INSPECTOR_EASE_OPEN: [number, number, number, number] = [0.22, 1, 0.36, 1];
 const INSPECTOR_EASE_CLOSE: [number, number, number, number] = [0.4, 0, 0.2, 1];
 
-function isBitSet(mask: number, bitIndex: number): boolean {
-  return (BigInt(mask) & (1n << BigInt(bitIndex))) !== 0n;
+function parseMaskBigInt(mask: string | bigint): bigint {
+  if (typeof mask === "bigint") return mask;
+  try {
+    return BigInt(mask || "0");
+  } catch {
+    return 0n;
+  }
 }
 
-function toggleBit(mask: number, bitIndex: number): number {
-  const next = BigInt(mask) ^ (1n << BigInt(bitIndex));
-  return Number(next);
+function isBitSet(mask: bigint | string, bitIndex: number): boolean {
+  return (parseMaskBigInt(mask) & (1n << BigInt(bitIndex))) !== 0n;
+}
+
+function toggleBit(mask: bigint, bitIndex: number): bigint {
+  return mask ^ (1n << BigInt(bitIndex));
 }
 
 export const ProcessInspector: React.FC<ProcessInspectorProps> = React.memo(
@@ -94,7 +102,7 @@ export const ProcessInspector: React.FC<ProcessInspectorProps> = React.memo(
     const [affinityInfo, setAffinityInfo] = useState<ProcessAffinityInfo | null>(
       null
     );
-    const [affinityMask, setAffinityMask] = useState<number>(0);
+    const [affinityMask, setAffinityMask] = useState<bigint>(0n);
     const [affinityLoading, setAffinityLoading] = useState(false);
 
     // On-demand Security state
@@ -125,19 +133,33 @@ export const ProcessInspector: React.FC<ProcessInspectorProps> = React.memo(
       ? getCachedProcessIcon(process.exePath)
       : null;
 
-    // Reset on PID switch
+    // Close inspector on Escape
+    useEffect(() => {
+      if (!process) return;
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") onClose();
+      };
+      window.addEventListener("keydown", onKey);
+      return () => window.removeEventListener("keydown", onKey);
+    }, [process, onClose]);
+
+    // Reset on PID switch (including all loading flags to prevent stuck spinners)
     useEffect(() => {
       setPriority("normal");
       setAffinityOpen(false);
       setAffinityInfo(null);
-      setAffinityMask(0);
+      setAffinityMask(0n);
+      setAffinityLoading(false);
       setSecurityInfo(null);
       setSecurityError(null);
+      setSecurityLoading(false);
       setModulesInfo(null);
       setModulesError(null);
+      setModulesLoading(false);
       setModuleFilter("");
       setEnvInfo(null);
       setEnvError(null);
+      setEnvLoading(false);
       setEnvFilter("");
 
       if (!process) {
@@ -179,7 +201,7 @@ export const ProcessInspector: React.FC<ProcessInspectorProps> = React.memo(
         .then((info) => {
           if (!active) return;
           setAffinityInfo(info);
-          setAffinityMask(info.processMask);
+          setAffinityMask(parseMaskBigInt(info.processMask));
         })
         .catch((err) => {
           if (!active) return;
@@ -195,7 +217,7 @@ export const ProcessInspector: React.FC<ProcessInspectorProps> = React.memo(
       return () => {
         active = false;
       };
-    }, [process?.pid, affinityOpen, affinityInfo?.pid, onActionFeedback, t]);
+    }, [process?.pid, isExited, affinityOpen, affinityInfo?.pid, onActionFeedback, t]);
 
     // Strictly On-Demand: load Security info only when "security" tab is selected
     useEffect(() => {
@@ -221,7 +243,7 @@ export const ProcessInspector: React.FC<ProcessInspectorProps> = React.memo(
       return () => {
         active = false;
       };
-    }, [process?.pid, process?.exePath, tab, securityInfo]);
+    }, [process?.pid, process?.exePath, tab, securityInfo, t]);
 
     // Strictly On-Demand: load Modules & Threads only when "modules" tab is selected
     useEffect(() => {
@@ -243,7 +265,7 @@ export const ProcessInspector: React.FC<ProcessInspectorProps> = React.memo(
       return () => {
         active = false;
       };
-    }, [process?.pid, tab, modulesInfo]);
+    }, [process?.pid, isExited, tab, modulesInfo]);
 
     // Strictly On-Demand: load Environment only when "env" tab is selected
     useEffect(() => {
@@ -265,7 +287,7 @@ export const ProcessInspector: React.FC<ProcessInspectorProps> = React.memo(
       return () => {
         active = false;
       };
-    }, [process?.pid, tab, envInfo]);
+    }, [process?.pid, isExited, tab, envInfo]);
 
     const parentProc = process?.parentPid
       ? allProcesses.find((p) => p.pid === process.parentPid)
@@ -297,13 +319,17 @@ export const ProcessInspector: React.FC<ProcessInspectorProps> = React.memo(
     const runAction = async (
       fn: () => Promise<ActionResult>,
       closeAfter = false
-    ) => {
-      if (busy) return;
+    ): Promise<boolean> => {
+      if (busy) return false;
       setBusy(true);
       try {
         const res = await fn();
         onActionFeedback(res);
         if (closeAfter && res.ok) onClose();
+        return res.ok;
+      } catch (err) {
+        onActionFeedback({ ok: false, message: String(err) });
+        return false;
       } finally {
         setBusy(false);
       }
@@ -314,18 +340,15 @@ export const ProcessInspector: React.FC<ProcessInspectorProps> = React.memo(
       setBusy(true);
       try {
         if (isExited) {
-          const target = process.cmdLine?.trim() || process.exePath;
+          const quotedExe = `"${process.exePath.replace(/"/g, "")}"`;
+          const target = process.cmdLine?.trim() || quotedExe;
           await api.runNewTask(target);
           onActionFeedback({
             ok: true,
             message: t("inspector.restartedExited", { name: process.name }),
           });
         } else {
-          const newPid = await api.restartProcess(
-            process.pid,
-            process.exePath,
-            process.cmdLine
-          );
+          const newPid = await api.restartProcess(process.pid);
           onActionFeedback({
             ok: true,
             message: t("inspector.restartedNew", {
@@ -371,11 +394,12 @@ export const ProcessInspector: React.FC<ProcessInspectorProps> = React.memo(
     };
 
     const handleApplyAffinity = async () => {
-      if (!process || !affinityInfo || affinityMask === 0 || busy) return;
+      if (!process || !affinityInfo || affinityMask === 0n || busy) return;
       setBusy(true);
       try {
-        await api.setProcessAffinity(process.pid, affinityMask);
-        setAffinityInfo({ ...affinityInfo, processMask: affinityMask });
+        const maskStr = affinityMask.toString();
+        await api.setProcessAffinity(process.pid, maskStr);
+        setAffinityInfo({ ...affinityInfo, processMask: maskStr });
         onActionFeedback({
           ok: true,
           message: t("inspector.affinitySaved", { name: process.name }),
@@ -392,8 +416,9 @@ export const ProcessInspector: React.FC<ProcessInspectorProps> = React.memo(
 
     const selectAffinityPreset = (preset: "all" | "p" | "e") => {
       if (!affinityInfo) return;
+      const sysMask = parseMaskBigInt(affinityInfo.systemMask);
       if (preset === "all") {
-        setAffinityMask(affinityInfo.systemMask);
+        setAffinityMask(sysMask);
         return;
       }
       let mask = 0n;
@@ -402,29 +427,35 @@ export const ProcessInspector: React.FC<ProcessInspectorProps> = React.memo(
           mask |= 1n << BigInt(c.index);
         }
       }
-      const clamped = mask & BigInt(affinityInfo.systemMask);
-      if (clamped !== 0n) setAffinityMask(Number(clamped));
+      const clamped = mask & sysMask;
+      if (clamped !== 0n) setAffinityMask(clamped);
     };
 
     const copyText = (text: string, label: string) => {
-      navigator.clipboard.writeText(text).then(() => {
-        onActionFeedback({
-          ok: true,
-          message: t("inspector.copied", { label }),
+      navigator.clipboard
+        .writeText(text)
+        .then(() => {
+          onActionFeedback({
+            ok: true,
+            message: t("inspector.copied", { label }),
+          });
+        })
+        .catch((err) => {
+          onActionFeedback({ ok: false, message: String(err) });
         });
-      });
     };
 
     const cat = process ? getCategoryMeta(process.category, language) : null;
     const cpuAvg30s = useMemo(() => {
-      if (!process || process.cpuHistory.length === 0) {
+      const hist = process?.cpuHistory;
+      if (!process || !hist || hist.length === 0) {
         return process?.cpuPercent ?? 0;
       }
       let sum = 0;
-      for (let i = 0; i < process.cpuHistory.length; i++) {
-        sum += process.cpuHistory[i];
+      for (let i = 0; i < hist.length; i++) {
+        sum += hist[i];
       }
-      return sum / process.cpuHistory.length;
+      return sum / hist.length;
     }, [process]);
 
     return (
@@ -455,6 +486,9 @@ export const ProcessInspector: React.FC<ProcessInspectorProps> = React.memo(
             }}
           >
             <aside
+              role="dialog"
+              aria-modal="false"
+              aria-label={process.name}
               className="h-full border-l flex flex-col overflow-hidden"
               style={{
                 width: INSPECTOR_WIDTH,
@@ -637,7 +671,7 @@ export const ProcessInspector: React.FC<ProcessInspectorProps> = React.memo(
                           {process.cpuPercent.toFixed(1)}%
                         </span>
                         <Sparkline
-                          data={process.cpuHistory}
+                          data={process.cpuHistory ?? []}
                           color="var(--accent-cpu)"
                           width={78}
                           height={26}
@@ -834,12 +868,14 @@ export const ProcessInspector: React.FC<ProcessInspectorProps> = React.memo(
                       <select
                         disabled={isExited}
                         value={priority}
-                        onChange={(e) => {
+                        onChange={async (e) => {
+                          const prev = priority;
                           const val = e.target.value;
                           setPriority(val);
-                          runAction(() =>
+                          const ok = await runAction(() =>
                             api.setProcessPriority(process.pid, val)
                           );
+                          if (!ok) setPriority(prev);
                         }}
                         className="flex-1 px-2.5 py-2 rounded-xl text-xs font-medium border outline-none cursor-pointer disabled:opacity-40"
                         style={{
@@ -1027,7 +1063,7 @@ export const ProcessInspector: React.FC<ProcessInspectorProps> = React.memo(
                             </div>
 
                             <button
-                              disabled={busy || affinityMask === 0}
+                              disabled={busy || affinityMask === 0n}
                               onClick={handleApplyAffinity}
                               className="w-full py-1.5 rounded-lg text-xs font-semibold text-white cursor-pointer disabled:opacity-40"
                               style={{ backgroundColor: "var(--accent-cpu)" }}
@@ -1390,7 +1426,7 @@ export const ProcessInspector: React.FC<ProcessInspectorProps> = React.memo(
                       <button
                         onClick={async () => {
                           try {
-                            await api.runNewTask(securityInfo.virustotalUrl);
+                            await api.openExternalUrl(securityInfo.virustotalUrl);
                           } catch (err) {
                             onActionFeedback({
                               ok: false,

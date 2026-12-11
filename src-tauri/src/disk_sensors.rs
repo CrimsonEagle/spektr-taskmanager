@@ -59,11 +59,11 @@ mod win_impl {
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
-    use windows::Win32::System::IO::DeviceIoControl;
     use windows::Win32::System::Performance::{
         PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
         PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
     };
+    use windows::Win32::System::IO::DeviceIoControl;
 
     const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D1400;
 
@@ -97,7 +97,7 @@ mod win_impl {
         response_counter: Option<PDH_HCOUNTER>,
         read_counter: Option<PDH_HCOUNTER>,
         write_counter: Option<PDH_HCOUNTER>,
-        array_buf: Vec<u8>,
+        array_buf: Vec<u64>,
         hw_cache: HashMap<String, DriveHardwareMeta>,
         system_drive: String,
     }
@@ -262,66 +262,83 @@ mod win_impl {
         }
 
         fn read_array(&mut self, counter: PDH_HCOUNTER) -> Vec<(String, f64)> {
+            const PDH_MORE_DATA: u32 = 0x8000_07D2;
+            const MAX_RETRIES: usize = 3;
+
             unsafe {
                 let mut buf_size: u32 = 0;
                 let mut item_count: u32 = 0;
-                let _ = PdhGetFormattedCounterArrayW(
+                let first = PdhGetFormattedCounterArrayW(
                     counter,
                     PDH_FMT_DOUBLE,
                     &mut buf_size,
                     &mut item_count,
                     None,
                 );
-                if buf_size == 0 || item_count == 0 {
-                    return Vec::new();
-                }
-                let needed = buf_size as usize;
-                if self.array_buf.len() < needed {
-                    self.array_buf.resize(needed, 0);
-                }
-                let items_ptr = self.array_buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-                if PdhGetFormattedCounterArrayW(
-                    counter,
-                    PDH_FMT_DOUBLE,
-                    &mut buf_size,
-                    &mut item_count,
-                    Some(items_ptr),
-                ) != 0
-                {
+                if (first != 0 && first != PDH_MORE_DATA) || buf_size == 0 || item_count == 0 {
                     return Vec::new();
                 }
 
-                let items = std::slice::from_raw_parts(items_ptr, item_count as usize);
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    let v = item.FmtValue.Anonymous.doubleValue;
-                    if !v.is_finite() {
+                for _ in 0..MAX_RETRIES {
+                    let words = (buf_size as usize).div_ceil(std::mem::size_of::<u64>());
+                    if self.array_buf.len() < words {
+                        self.array_buf.resize(words, 0);
+                    }
+                    let cap_bytes = self.array_buf.len() * std::mem::size_of::<u64>();
+                    let mut req_size = cap_bytes as u32;
+                    let mut count: u32 = 0;
+                    let items_ptr = self.array_buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+                    let status = PdhGetFormattedCounterArrayW(
+                        counter,
+                        PDH_FMT_DOUBLE,
+                        &mut req_size,
+                        &mut count,
+                        Some(items_ptr),
+                    );
+                    if status == PDH_MORE_DATA && req_size > 0 {
+                        buf_size = req_size.saturating_add(1024);
                         continue;
                     }
-                    let name = item.szName.to_string().unwrap_or_default();
-                    out.push((name, v));
+                    if status != 0 {
+                        return Vec::new();
+                    }
+
+                    let max_items = cap_bytes / std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+                    let safe_count = (count as usize).min(max_items);
+                    let items = std::slice::from_raw_parts(items_ptr, safe_count);
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        let v = item.FmtValue.Anonymous.doubleValue;
+                        if !v.is_finite() {
+                            continue;
+                        }
+                        let name = item.szName.to_string().unwrap_or_default();
+                        out.push((name, v));
+                    }
+                    return out;
                 }
-                out
+                Vec::new()
             }
         }
     }
 
     pub fn normalize_drive_key(mount_or_inst: &str) -> String {
-        let trimmed = mount_or_inst.trim().trim_end_matches('\\').trim_end_matches('/');
-        if trimmed.len() == 2 && trimmed.ends_with(':') {
-            trimmed.to_uppercase()
-        } else {
-            trimmed.to_uppercase()
-        }
+        mount_or_inst
+            .trim()
+            .trim_end_matches('\\')
+            .trim_end_matches('/')
+            .to_uppercase()
     }
 
-    fn open_disk_pdh() -> (
+    type DiskPdhHandles = (
         Option<PDH_HQUERY>,
         Option<PDH_HCOUNTER>,
         Option<PDH_HCOUNTER>,
         Option<PDH_HCOUNTER>,
         Option<PDH_HCOUNTER>,
-    ) {
+    );
+
+    fn open_disk_pdh() -> DiskPdhHandles {
         unsafe {
             let mut query = PDH_HQUERY::default();
             if PdhOpenQueryW(None, 0, &mut query) != 0 {
@@ -401,9 +418,8 @@ mod win_impl {
                 return (None, None);
             }
 
-            let hdr = std::ptr::read_unaligned(
-                out_buf.as_ptr() as *const StorageDeviceDescriptorHeader
-            );
+            let hdr =
+                std::ptr::read_unaligned(out_buf.as_ptr() as *const StorageDeviceDescriptorHeader);
             let valid_len = (returned as usize).min(out_buf.len());
 
             let vendor = read_cstr_at(&out_buf[..valid_len], hdr.vendor_id_offset as usize);
@@ -450,7 +466,11 @@ mod win_impl {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        if s.is_empty() { None } else { Some(s) }
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
     }
 }
 
@@ -460,4 +480,16 @@ pub use win_impl::{normalize_drive_key, DiskSensorCollector};
 #[cfg(not(windows))]
 pub fn normalize_drive_key(mount_or_inst: &str) -> String {
     mount_or_inst.trim().to_uppercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_drive_key_strips_slashes_and_uppercases() {
+        assert_eq!(normalize_drive_key("c:\\"), "C:");
+        assert_eq!(normalize_drive_key(" d:/ "), "D:");
+        assert_eq!(normalize_drive_key("E:"), "E:");
+    }
 }

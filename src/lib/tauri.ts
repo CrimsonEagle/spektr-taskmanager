@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
-import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
-import { open, save } from "@tauri-apps/plugin-dialog";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { open } from "@tauri-apps/plugin-dialog";
 import {
   ActionResult,
   AdminPreferenceResult,
@@ -80,7 +80,7 @@ export const api = {
     invoke<ActionResult>("set_process_priority", { pid, level }),
   getProcessAffinity: (pid: number) =>
     invoke<ProcessAffinityInfo>("get_process_affinity", { pid }),
-  setProcessAffinity: (pid: number, mask: number) =>
+  setProcessAffinity: (pid: number, mask: string) =>
     invoke<void>("set_process_affinity", { pid, mask }),
   pickWindowPid: () => invoke<number | null>("pick_window_pid"),
   getProcessSecurityInfo: (exePath: string) =>
@@ -112,14 +112,26 @@ export const api = {
     invoke<Record<string, string>>("get_process_icons", { paths }),
   setEfficiencyMode: (pid: number, enable: boolean) =>
     invoke<ActionResult>("set_efficiency_mode", { pid, enable }),
-  restartProcess: (pid: number, exePath: string, cmdLine: string) =>
-    invoke<number>("restart_process", { pid, exePath, cmdLine }),
+  restartProcess: (pid: number) =>
+    invoke<number>("restart_process", { pid }),
   trimWorkingSet: (pid: number) =>
     invoke<number>("trim_working_set", { pid }),
   runNewTask: (command: string) =>
     invoke<void>("run_new_task", { command }),
-  exportReport: (path: string, content: string) =>
-    invoke<void>("export_report", { path, content }),
+  openExternalUrl: (url: string) =>
+    invoke<void>("open_external_url", { url }),
+  exportReport: (
+    defaultName: string,
+    filterName: string,
+    extension: "json" | "csv" | "md",
+    content: string
+  ) =>
+    invoke<string | null>("export_report", {
+      defaultName,
+      filterName,
+      extension,
+      content,
+    }),
   openFileLocation: (exePath: string) =>
     invoke<ActionResult>("open_file_location", { exePath }),
   restartExplorer: () => invoke<ActionResult>("restart_explorer"),
@@ -156,18 +168,6 @@ export const api = {
     if (typeof selected === "string") return selected;
     return null;
   },
-  saveFile: async (
-    defaultPath: string,
-    filterName: string,
-    extensions: string[]
-  ): Promise<string | null> => {
-    const selected = await save({
-      defaultPath,
-      filters: [{ name: filterName, extensions }],
-    });
-    if (typeof selected === "string") return selected;
-    return null;
-  },
 
   subscribeTelemetry: (cb: (snap: TelemetrySnapshot) => void): Promise<UnlistenFn> =>
     listen<TelemetrySnapshot>("telemetry-update", (e) => cb(e.payload)),
@@ -179,7 +179,6 @@ export const api = {
     listen<RuleAlertEvent>("rule-alert", (e) => cb(e.payload)),
 
   window: {
-    minimize: () => getCurrentWindow().minimize(),
     toggleMaximize: () => getCurrentWindow().toggleMaximize(),
     close: () => getCurrentWindow().close(),
     startDragging: () => getCurrentWindow().startDragging(),
@@ -187,19 +186,5 @@ export const api = {
     onResized: (cb: () => void): Promise<UnlistenFn> =>
       getCurrentWindow().onResized(() => cb()),
     setTheme: (theme: ResolvedTheme) => getCurrentWindow().setTheme(theme),
-    enterMiniHud: async () => {
-      const win = getCurrentWindow();
-      const max = await win.isMaximized();
-      if (max) await win.unmaximize();
-      await win.setMinSize(new LogicalSize(340, 175));
-      await win.setSize(new LogicalSize(380, 196));
-      await win.setAlwaysOnTop(true);
-    },
-    exitMiniHud: async () => {
-      const win = getCurrentWindow();
-      await win.setAlwaysOnTop(false);
-      await win.setMinSize(new LogicalSize(960, 640));
-      await win.setSize(new LogicalSize(1340, 860));
-    },
   },
 };

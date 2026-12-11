@@ -110,11 +110,11 @@ function appendHistoryPoint(
 export function useTelemetry() {
   const [snapshot, setSnapshot] = useState<TelemetrySnapshot | null>(null);
   const [history, setHistory] = useState<HistoryPoint[]>([]);
-  const [isConnected, setIsConnected] = useState(false);
 
   const cpuHistoryMapRef = useRef<Map<number, number[]>>(new Map());
   const exitedCacheRef = useRef<Map<number, ProcessEntry>>(new Map());
   const lastSeenByPidRef = useRef<Map<number, ProcessEntry>>(new Map());
+  const latestTimestampMsRef = useRef<number>(0);
   const pendingSnapshotRef = useRef<TelemetrySnapshot | null>(null);
   const pendingPointsRef = useRef<HistoryPoint[]>([]);
 
@@ -133,7 +133,6 @@ export function useTelemetry() {
       if (pendingSnap) {
         pendingSnapshotRef.current = null;
         setSnapshot(pendingSnap);
-        setIsConnected(true);
       }
       if (pendingPts.length > 0) {
         pendingPointsRef.current = [];
@@ -151,7 +150,9 @@ export function useTelemetry() {
     Promise.all([api.getSnapshot(), api.getHistory()])
       .then(([snap, hist]) => {
         if (!mounted) return;
-        if (snap) {
+        // Guard against race condition where a newer live telemetry-update already arrived
+        if (snap && snap.timestampMs >= latestTimestampMsRef.current) {
+          latestTimestampMsRef.current = snap.timestampMs;
           const enriched = enrichProcessHistory(
             snap,
             cpuHistoryMapRef.current,
@@ -159,7 +160,6 @@ export function useTelemetry() {
             lastSeenByPidRef.current
           );
           setSnapshot(enriched);
-          setIsConnected(true);
         }
         if (hist && hist.length > 0) {
           setHistory((prev) => mergeHistoryPoints(hist, prev));
@@ -172,6 +172,10 @@ export function useTelemetry() {
     api
       .subscribeTelemetry((rawSnap) => {
         if (!mounted) return;
+        if (rawSnap.timestampMs < latestTimestampMsRef.current) {
+          return;
+        }
+        latestTimestampMsRef.current = rawSnap.timestampMs;
         const snap = enrichProcessHistory(
           rawSnap,
           cpuHistoryMapRef.current,
@@ -195,7 +199,6 @@ export function useTelemetry() {
         }
 
         setSnapshot(snap);
-        setIsConnected(true);
         setHistory((prev) => appendHistoryPoint(prev, snap.latestPoint));
       })
       .then((fn) => {
@@ -211,5 +214,5 @@ export function useTelemetry() {
     };
   }, []);
 
-  return { snapshot, history, isConnected, getExitedProcess };
+  return { snapshot, history, getExitedProcess };
 }

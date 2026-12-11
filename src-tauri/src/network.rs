@@ -66,68 +66,156 @@ fn lookup_proc(
 }
 
 #[cfg(windows)]
-fn list_tcp_v4(
-    proc_lookup: &HashMap<u32, (String, String, String)>,
-) -> Vec<NetworkConnectionEntry> {
+fn query_iphelper_rows<Row: Copy, F>(table_offset: usize, mut fetch: F) -> Vec<Row>
+where
+    F: FnMut(Option<*mut std::ffi::c_void>, &mut u32) -> u32,
+{
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const MAX_RETRIES: usize = 4;
+
+    let mut size: u32 = 0;
+    let _ = fetch(None, &mut size);
+    if size == 0 {
+        return Vec::new();
+    }
+
+    let mut buffer: Vec<u64> = Vec::new();
+    for _ in 0..MAX_RETRIES {
+        let words = (size as usize).div_ceil(std::mem::size_of::<u64>());
+        buffer.resize(words, 0);
+        let mut req_size = (buffer.len() * std::mem::size_of::<u64>()) as u32;
+        let ret = fetch(
+            Some(buffer.as_mut_ptr() as *mut std::ffi::c_void),
+            &mut req_size,
+        );
+        if ret == 0 {
+            let valid_bytes = (req_size as usize).min(buffer.len() * std::mem::size_of::<u64>());
+            if valid_bytes < table_offset.max(std::mem::size_of::<u32>()) {
+                return Vec::new();
+            }
+            let base = buffer.as_ptr() as *const u8;
+            let count = unsafe { std::ptr::read_unaligned(base as *const u32) } as usize;
+            let row_size = std::mem::size_of::<Row>();
+            let max_rows = (valid_bytes - table_offset) / row_size.max(1);
+            let safe_count = count.min(max_rows);
+            let mut rows = Vec::with_capacity(safe_count);
+            for i in 0..safe_count {
+                let row = unsafe {
+                    std::ptr::read_unaligned(base.add(table_offset + i * row_size) as *const Row)
+                };
+                rows.push(row);
+            }
+            return rows;
+        }
+        if ret == ERROR_INSUFFICIENT_BUFFER && req_size > 0 {
+            size = req_size.saturating_add(4096);
+            continue;
+        }
+        return Vec::new();
+    }
+    Vec::new()
+}
+
+#[cfg(windows)]
+fn query_tcp_v4_rows() -> Vec<windows::Win32::NetworkManagement::IpHelper::MIB_TCPROW_OWNER_PID> {
     use windows::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+        GetExtendedTcpTable, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
     };
     use windows::Win32::Networking::WinSock::AF_INET;
 
-    let mut entries = Vec::new();
-    unsafe {
-        let mut size: u32 = 0;
-        let _ = GetExtendedTcpTable(
-            None,
-            &mut size,
-            false,
-            AF_INET.0 as u32,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
-        );
-        if size == 0 {
-            return entries;
-        }
-        let mut buffer = vec![0u8; size as usize];
-        let ret = GetExtendedTcpTable(
-            Some(buffer.as_mut_ptr() as *mut _),
-            &mut size,
-            false,
-            AF_INET.0 as u32,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
-        );
-        if ret != 0 {
-            return entries;
-        }
+    query_iphelper_rows(
+        std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table),
+        |buf, size| unsafe {
+            GetExtendedTcpTable(
+                buf,
+                size,
+                false,
+                AF_INET.0 as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        },
+    )
+}
 
-        let table = &*(buffer.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
-        let count = table.dwNumEntries as usize;
-        let rows_ptr = table.table.as_ptr();
-        let rows = std::slice::from_raw_parts(rows_ptr, count);
+#[cfg(windows)]
+fn query_tcp_v6_rows() -> Vec<windows::Win32::NetworkManagement::IpHelper::MIB_TCP6ROW_OWNER_PID> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCP6TABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
+    };
+    use windows::Win32::Networking::WinSock::AF_INET6;
 
-        for row in rows {
-            let local_ip = Ipv4Addr::from(u32::from_be(row.dwLocalAddr)).to_string();
-            let remote_ip = Ipv4Addr::from(u32::from_be(row.dwRemoteAddr)).to_string();
-            let local_port = ntohs_u32(row.dwLocalPort);
-            let remote_port = ntohs_u32(row.dwRemotePort);
-            let pid = row.dwOwningPid;
-            let (name, subtitle, category) = lookup_proc(proc_lookup, pid);
+    query_iphelper_rows(
+        std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table),
+        |buf, size| unsafe {
+            GetExtendedTcpTable(
+                buf,
+                size,
+                false,
+                AF_INET6.0 as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        },
+    )
+}
 
-            entries.push(NetworkConnectionEntry {
-                protocol: "TCP".to_string(),
-                local_addr: local_ip,
-                local_port,
-                remote_addr: remote_ip,
-                remote_port,
-                state: tcp_state_name(row.dwState).to_string(),
-                pid,
-                process_name: name,
-                process_subtitle: subtitle,
-                category,
-            });
-        }
-        let _ = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+#[cfg(windows)]
+fn query_udp_v4_rows() -> Vec<windows::Win32::NetworkManagement::IpHelper::MIB_UDPROW_OWNER_PID> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetExtendedUdpTable, MIB_UDPTABLE_OWNER_PID, UDP_TABLE_OWNER_PID,
+    };
+    use windows::Win32::Networking::WinSock::AF_INET;
+
+    query_iphelper_rows(
+        std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table),
+        |buf, size| unsafe {
+            GetExtendedUdpTable(buf, size, false, AF_INET.0 as u32, UDP_TABLE_OWNER_PID, 0)
+        },
+    )
+}
+
+#[cfg(windows)]
+fn query_udp_v6_rows() -> Vec<windows::Win32::NetworkManagement::IpHelper::MIB_UDP6ROW_OWNER_PID> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetExtendedUdpTable, MIB_UDP6TABLE_OWNER_PID, UDP_TABLE_OWNER_PID,
+    };
+    use windows::Win32::Networking::WinSock::AF_INET6;
+
+    query_iphelper_rows(
+        std::mem::offset_of!(MIB_UDP6TABLE_OWNER_PID, table),
+        |buf, size| unsafe {
+            GetExtendedUdpTable(buf, size, false, AF_INET6.0 as u32, UDP_TABLE_OWNER_PID, 0)
+        },
+    )
+}
+
+#[cfg(windows)]
+fn list_tcp_v4(
+    proc_lookup: &HashMap<u32, (String, String, String)>,
+) -> Vec<NetworkConnectionEntry> {
+    let rows = query_tcp_v4_rows();
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        let local_ip = Ipv4Addr::from(u32::from_be(row.dwLocalAddr)).to_string();
+        let remote_ip = Ipv4Addr::from(u32::from_be(row.dwRemoteAddr)).to_string();
+        let local_port = ntohs_u32(row.dwLocalPort);
+        let remote_port = ntohs_u32(row.dwRemotePort);
+        let pid = row.dwOwningPid;
+        let (name, subtitle, category) = lookup_proc(proc_lookup, pid);
+
+        entries.push(NetworkConnectionEntry {
+            protocol: "TCP".to_string(),
+            local_addr: local_ip,
+            local_port,
+            remote_addr: remote_ip,
+            remote_port,
+            state: tcp_state_name(row.dwState).to_string(),
+            pid,
+            process_name: name,
+            process_subtitle: subtitle,
+            category,
+        });
     }
     entries
 }
@@ -136,63 +224,28 @@ fn list_tcp_v4(
 fn list_tcp_v6(
     proc_lookup: &HashMap<u32, (String, String, String)>,
 ) -> Vec<NetworkConnectionEntry> {
-    use windows::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, MIB_TCP6TABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
-    };
-    use windows::Win32::Networking::WinSock::AF_INET6;
+    let rows = query_tcp_v6_rows();
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        let local_ip = Ipv6Addr::from(row.ucLocalAddr).to_string();
+        let remote_ip = Ipv6Addr::from(row.ucRemoteAddr).to_string();
+        let local_port = ntohs_u32(row.dwLocalPort);
+        let remote_port = ntohs_u32(row.dwRemotePort);
+        let pid = row.dwOwningPid;
+        let (name, subtitle, category) = lookup_proc(proc_lookup, pid);
 
-    let mut entries = Vec::new();
-    unsafe {
-        let mut size: u32 = 0;
-        let _ = GetExtendedTcpTable(
-            None,
-            &mut size,
-            false,
-            AF_INET6.0 as u32,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
-        );
-        if size == 0 {
-            return entries;
-        }
-        let mut buffer = vec![0u8; size as usize];
-        let ret = GetExtendedTcpTable(
-            Some(buffer.as_mut_ptr() as *mut _),
-            &mut size,
-            false,
-            AF_INET6.0 as u32,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
-        );
-        if ret != 0 {
-            return entries;
-        }
-
-        let table = &*(buffer.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
-        let count = table.dwNumEntries as usize;
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
-
-        for row in rows {
-            let local_ip = Ipv6Addr::from(row.ucLocalAddr).to_string();
-            let remote_ip = Ipv6Addr::from(row.ucRemoteAddr).to_string();
-            let local_port = ntohs_u32(row.dwLocalPort);
-            let remote_port = ntohs_u32(row.dwRemotePort);
-            let pid = row.dwOwningPid;
-            let (name, subtitle, category) = lookup_proc(proc_lookup, pid);
-
-            entries.push(NetworkConnectionEntry {
-                protocol: "TCPv6".to_string(),
-                local_addr: local_ip,
-                local_port,
-                remote_addr: remote_ip,
-                remote_port,
-                state: tcp_state_name(row.dwState).to_string(),
-                pid,
-                process_name: name,
-                process_subtitle: subtitle,
-                category,
-            });
-        }
+        entries.push(NetworkConnectionEntry {
+            protocol: "TCPv6".to_string(),
+            local_addr: local_ip,
+            local_port,
+            remote_addr: remote_ip,
+            remote_port,
+            state: tcp_state_name(row.dwState).to_string(),
+            pid,
+            process_name: name,
+            process_subtitle: subtitle,
+            category,
+        });
     }
     entries
 }
@@ -201,54 +254,26 @@ fn list_tcp_v6(
 fn list_udp_v4(
     proc_lookup: &HashMap<u32, (String, String, String)>,
 ) -> Vec<NetworkConnectionEntry> {
-    use windows::Win32::NetworkManagement::IpHelper::{
-        GetExtendedUdpTable, MIB_UDPTABLE_OWNER_PID, UDP_TABLE_OWNER_PID,
-    };
-    use windows::Win32::Networking::WinSock::AF_INET;
+    let rows = query_udp_v4_rows();
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        let local_ip = Ipv4Addr::from(u32::from_be(row.dwLocalAddr)).to_string();
+        let local_port = ntohs_u32(row.dwLocalPort);
+        let pid = row.dwOwningPid;
+        let (name, subtitle, category) = lookup_proc(proc_lookup, pid);
 
-    let mut entries = Vec::new();
-    unsafe {
-        let mut size: u32 = 0;
-        let _ = GetExtendedUdpTable(None, &mut size, false, AF_INET.0 as u32, UDP_TABLE_OWNER_PID, 0);
-        if size == 0 {
-            return entries;
-        }
-        let mut buffer = vec![0u8; size as usize];
-        let ret = GetExtendedUdpTable(
-            Some(buffer.as_mut_ptr() as *mut _),
-            &mut size,
-            false,
-            AF_INET.0 as u32,
-            UDP_TABLE_OWNER_PID,
-            0,
-        );
-        if ret != 0 {
-            return entries;
-        }
-
-        let table = &*(buffer.as_ptr() as *const MIB_UDPTABLE_OWNER_PID);
-        let count = table.dwNumEntries as usize;
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
-
-        for row in rows {
-            let local_ip = Ipv4Addr::from(u32::from_be(row.dwLocalAddr)).to_string();
-            let local_port = ntohs_u32(row.dwLocalPort);
-            let pid = row.dwOwningPid;
-            let (name, subtitle, category) = lookup_proc(proc_lookup, pid);
-
-            entries.push(NetworkConnectionEntry {
-                protocol: "UDP".to_string(),
-                local_addr: local_ip,
-                local_port,
-                remote_addr: "*".to_string(),
-                remote_port: 0,
-                state: "LISTENING".to_string(),
-                pid,
-                process_name: name,
-                process_subtitle: subtitle,
-                category,
-            });
-        }
+        entries.push(NetworkConnectionEntry {
+            protocol: "UDP".to_string(),
+            local_addr: local_ip,
+            local_port,
+            remote_addr: "*".to_string(),
+            remote_port: 0,
+            state: "LISTENING".to_string(),
+            pid,
+            process_name: name,
+            process_subtitle: subtitle,
+            category,
+        });
     }
     entries
 }
@@ -257,61 +282,26 @@ fn list_udp_v4(
 fn list_udp_v6(
     proc_lookup: &HashMap<u32, (String, String, String)>,
 ) -> Vec<NetworkConnectionEntry> {
-    use windows::Win32::NetworkManagement::IpHelper::{
-        GetExtendedUdpTable, MIB_UDP6TABLE_OWNER_PID, UDP_TABLE_OWNER_PID,
-    };
-    use windows::Win32::Networking::WinSock::AF_INET6;
+    let rows = query_udp_v6_rows();
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        let local_ip = Ipv6Addr::from(row.ucLocalAddr).to_string();
+        let local_port = ntohs_u32(row.dwLocalPort);
+        let pid = row.dwOwningPid;
+        let (name, subtitle, category) = lookup_proc(proc_lookup, pid);
 
-    let mut entries = Vec::new();
-    unsafe {
-        let mut size: u32 = 0;
-        let _ = GetExtendedUdpTable(
-            None,
-            &mut size,
-            false,
-            AF_INET6.0 as u32,
-            UDP_TABLE_OWNER_PID,
-            0,
-        );
-        if size == 0 {
-            return entries;
-        }
-        let mut buffer = vec![0u8; size as usize];
-        let ret = GetExtendedUdpTable(
-            Some(buffer.as_mut_ptr() as *mut _),
-            &mut size,
-            false,
-            AF_INET6.0 as u32,
-            UDP_TABLE_OWNER_PID,
-            0,
-        );
-        if ret != 0 {
-            return entries;
-        }
-
-        let table = &*(buffer.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID);
-        let count = table.dwNumEntries as usize;
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
-
-        for row in rows {
-            let local_ip = Ipv6Addr::from(row.ucLocalAddr).to_string();
-            let local_port = ntohs_u32(row.dwLocalPort);
-            let pid = row.dwOwningPid;
-            let (name, subtitle, category) = lookup_proc(proc_lookup, pid);
-
-            entries.push(NetworkConnectionEntry {
-                protocol: "UDPv6".to_string(),
-                local_addr: local_ip,
-                local_port,
-                remote_addr: "*".to_string(),
-                remote_port: 0,
-                state: "LISTENING".to_string(),
-                pid,
-                process_name: name,
-                process_subtitle: subtitle,
-                category,
-            });
-        }
+        entries.push(NetworkConnectionEntry {
+            protocol: "UDPv6".to_string(),
+            local_addr: local_ip,
+            local_port,
+            remote_addr: "*".to_string(),
+            remote_port: 0,
+            state: "LISTENING".to_string(),
+            pid,
+            process_name: name,
+            process_subtitle: subtitle,
+            category,
+        });
     }
     entries
 }
@@ -320,151 +310,27 @@ fn list_udp_v6(
 /// Lightweight per-PID connection counter for telemetry ticks.
 /// Returns `HashMap<pid, (listening_count, established_count)>` without IP string formatting or sorting.
 pub fn count_connections_per_pid() -> HashMap<u32, (u32, u32)> {
-    use windows::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6TABLE_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
-        MIB_UDP6TABLE_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL,
-        UDP_TABLE_OWNER_PID,
-    };
-    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
-
     let mut counts: HashMap<u32, (u32, u32)> = HashMap::new();
 
-    unsafe {
-        // TCP v4
-        let mut size: u32 = 0;
-        let _ = GetExtendedTcpTable(
-            None,
-            &mut size,
-            false,
-            AF_INET.0 as u32,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
-        );
-        if size > 0 {
-            let mut buffer = vec![0u8; size as usize];
-            if GetExtendedTcpTable(
-                Some(buffer.as_mut_ptr() as *mut _),
-                &mut size,
-                false,
-                AF_INET.0 as u32,
-                TCP_TABLE_OWNER_PID_ALL,
-                0,
-            ) == 0
-            {
-                let table = &*(buffer.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
-                let rows = std::slice::from_raw_parts(
-                    table.table.as_ptr(),
-                    table.dwNumEntries as usize,
-                );
-                for row in rows {
-                    match row.dwState {
-                        2 => counts.entry(row.dwOwningPid).or_insert((0, 0)).0 += 1,
-                        5 => counts.entry(row.dwOwningPid).or_insert((0, 0)).1 += 1,
-                        _ => {}
-                    }
-                }
-            }
+    for row in query_tcp_v4_rows() {
+        match row.dwState {
+            2 => counts.entry(row.dwOwningPid).or_insert((0, 0)).0 += 1,
+            5 => counts.entry(row.dwOwningPid).or_insert((0, 0)).1 += 1,
+            _ => {}
         }
-
-        // TCP v6
-        let mut size: u32 = 0;
-        let _ = GetExtendedTcpTable(
-            None,
-            &mut size,
-            false,
-            AF_INET6.0 as u32,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
-        );
-        if size > 0 {
-            let mut buffer = vec![0u8; size as usize];
-            if GetExtendedTcpTable(
-                Some(buffer.as_mut_ptr() as *mut _),
-                &mut size,
-                false,
-                AF_INET6.0 as u32,
-                TCP_TABLE_OWNER_PID_ALL,
-                0,
-            ) == 0
-            {
-                let table = &*(buffer.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
-                let rows = std::slice::from_raw_parts(
-                    table.table.as_ptr(),
-                    table.dwNumEntries as usize,
-                );
-                for row in rows {
-                    match row.dwState {
-                        2 => counts.entry(row.dwOwningPid).or_insert((0, 0)).0 += 1,
-                        5 => counts.entry(row.dwOwningPid).or_insert((0, 0)).1 += 1,
-                        _ => {}
-                    }
-                }
-            }
+    }
+    for row in query_tcp_v6_rows() {
+        match row.dwState {
+            2 => counts.entry(row.dwOwningPid).or_insert((0, 0)).0 += 1,
+            5 => counts.entry(row.dwOwningPid).or_insert((0, 0)).1 += 1,
+            _ => {}
         }
-
-        // UDP v4 (all entries counted as listening)
-        let mut size: u32 = 0;
-        let _ = GetExtendedUdpTable(
-            None,
-            &mut size,
-            false,
-            AF_INET.0 as u32,
-            UDP_TABLE_OWNER_PID,
-            0,
-        );
-        if size > 0 {
-            let mut buffer = vec![0u8; size as usize];
-            if GetExtendedUdpTable(
-                Some(buffer.as_mut_ptr() as *mut _),
-                &mut size,
-                false,
-                AF_INET.0 as u32,
-                UDP_TABLE_OWNER_PID,
-                0,
-            ) == 0
-            {
-                let table = &*(buffer.as_ptr() as *const MIB_UDPTABLE_OWNER_PID);
-                let rows = std::slice::from_raw_parts(
-                    table.table.as_ptr(),
-                    table.dwNumEntries as usize,
-                );
-                for row in rows {
-                    counts.entry(row.dwOwningPid).or_insert((0, 0)).0 += 1;
-                }
-            }
-        }
-
-        // UDP v6 (all entries counted as listening)
-        let mut size: u32 = 0;
-        let _ = GetExtendedUdpTable(
-            None,
-            &mut size,
-            false,
-            AF_INET6.0 as u32,
-            UDP_TABLE_OWNER_PID,
-            0,
-        );
-        if size > 0 {
-            let mut buffer = vec![0u8; size as usize];
-            if GetExtendedUdpTable(
-                Some(buffer.as_mut_ptr() as *mut _),
-                &mut size,
-                false,
-                AF_INET6.0 as u32,
-                UDP_TABLE_OWNER_PID,
-                0,
-            ) == 0
-            {
-                let table = &*(buffer.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID);
-                let rows = std::slice::from_raw_parts(
-                    table.table.as_ptr(),
-                    table.dwNumEntries as usize,
-                );
-                for row in rows {
-                    counts.entry(row.dwOwningPid).or_insert((0, 0)).0 += 1;
-                }
-            }
-        }
+    }
+    for row in query_udp_v4_rows() {
+        counts.entry(row.dwOwningPid).or_insert((0, 0)).0 += 1;
+    }
+    for row in query_udp_v6_rows() {
+        counts.entry(row.dwOwningPid).or_insert((0, 0)).0 += 1;
     }
 
     counts
@@ -553,8 +419,9 @@ pub fn resolve_reverse_dns(ip: &str) -> Result<Option<String>, String> {
     const MAX_DNS_CACHE: usize = 256;
     const DNS_TTL: Duration = Duration::from_secs(600);
 
+    type DnsCacheMap = HashMap<String, (Option<String>, Instant)>;
     static WSA_INIT: OnceLock<bool> = OnceLock::new();
-    static DNS_CACHE: OnceLock<Mutex<HashMap<String, (Option<String>, Instant)>>> = OnceLock::new();
+    static DNS_CACHE: OnceLock<Mutex<DnsCacheMap>> = OnceLock::new();
 
     let trimmed = ip.trim();
     let parsed: IpAddr = trimmed
@@ -603,12 +470,12 @@ pub fn resolve_reverse_dns(ip: &str) -> Result<Option<String>, String> {
                 )
             }
             IpAddr::V6(v6) => {
-                let mut sa = SOCKADDR_IN6::default();
-                sa.sin6_family = AF_INET6;
-                sa.sin6_addr = IN6_ADDR {
-                    u: IN6_ADDR_0 {
-                        Byte: v6.octets(),
+                let sa = SOCKADDR_IN6 {
+                    sin6_family: AF_INET6,
+                    sin6_addr: IN6_ADDR {
+                        u: IN6_ADDR_0 { Byte: v6.octets() },
                     },
+                    ..Default::default()
                 };
                 getnameinfo(
                     &sa as *const SOCKADDR_IN6 as *const SOCKADDR,

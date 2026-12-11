@@ -24,6 +24,8 @@ import { InteractiveAreaChart } from "../components/charts/InteractiveAreaChart"
 import { Sparkline } from "../components/charts/Sparkline";
 import { localizeSpikeReason, TranslationKey, useI18n } from "../i18n";
 import {
+  escapeCsvCell,
+  escapeMdCell,
   formatBytes,
   formatSpeed,
   formatTimeShort,
@@ -287,10 +289,16 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
     };
   }, [exportMenuOpen]);
 
-  const slicedHistory = useMemo(
-    () => history.slice(-windowSec),
-    [history, windowSec]
-  );
+  const slicedHistory = useMemo(() => {
+    if (history.length === 0) return [];
+    const latestTs = history[history.length - 1].timestampMs;
+    const cutoffTs = latestTs - windowSec * 1000;
+    let startIdx = 0;
+    while (startIdx < history.length && history[startIdx].timestampMs < cutoffTs) {
+      startIdx++;
+    }
+    return history.slice(startIdx);
+  }, [history, windowSec]);
 
   // Jump from Overview spike alert -> select a smart ±2.5s window around that spike
   useEffect(() => {
@@ -410,229 +418,243 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
   const isRangeMode = activePoints.length > 1;
   const isPinned = selectedRange !== null;
 
-  const analytics = useMemo(() => {
-    const n = activePoints.length;
-    let sumCpu = 0;
-    let maxCpu = 0;
-    let sumRam = 0;
-    let maxRam = 0;
-    let sumGpu = 0;
-    let maxGpu = 0;
-    let sumGpuSelected = 0;
-    let maxGpuSelected = 0;
-    let sumGpu3d = 0;
-    let sumGpuCopy = 0;
-    let sumGpuEncode = 0;
-    let sumGpuDecode = 0;
-    let sumDisk = 0;
-    let maxDisk = 0;
-    let sumNet = 0;
-    let maxNet = 0;
-    let sumUnacc = 0;
-    let maxUnacc = 0;
+  const computeAnalytics = useCallback(
+    (points: HistoryPoint[]) => {
+      const safePoints = points.length > 0 ? points : [snapshot.latestPoint];
+      const n = safePoints.length;
+      let sumCpu = 0;
+      let maxCpu = 0;
+      let sumRam = 0;
+      let maxRam = 0;
+      let sumGpu = 0;
+      let maxGpu = 0;
+      let sumGpuSelected = 0;
+      let maxGpuSelected = 0;
+      let sumGpu3d = 0;
+      let sumGpuCopy = 0;
+      let sumGpuEncode = 0;
+      let sumGpuDecode = 0;
+      let sumDisk = 0;
+      let maxDisk = 0;
+      let sumNet = 0;
+      let maxNet = 0;
+      let sumUnacc = 0;
+      let maxUnacc = 0;
 
-    const gpuSelectedSelector = GPU_SERIES_META[activeGpuSeries].selector;
+      const gpuSelectedSelector = GPU_SERIES_META[activeGpuSeries].selector;
 
-    for (let i = 0; i < n; i++) {
-      const p = activePoints[i];
-      sumCpu += p.cpuPercent;
-      if (p.cpuPercent > maxCpu) maxCpu = p.cpuPercent;
-      sumRam += p.ramPercent;
-      if (p.ramPercent > maxRam) maxRam = p.ramPercent;
-      sumGpu += p.gpuPercent;
-      if (p.gpuPercent > maxGpu) maxGpu = p.gpuPercent;
-      const gSel = gpuSelectedSelector(p);
-      sumGpuSelected += gSel;
-      if (gSel > maxGpuSelected) maxGpuSelected = gSel;
-      sumGpu3d += p.gpuEngine3d ?? 0;
-      sumGpuCopy += p.gpuEngineCopy ?? 0;
-      sumGpuEncode += p.gpuEngineEncode ?? 0;
-      sumGpuDecode += p.gpuEngineDecode ?? 0;
-      sumDisk += p.diskMbPerSec;
-      if (p.diskMbPerSec > maxDisk) maxDisk = p.diskMbPerSec;
-      sumNet += p.netKbPerSec;
-      if (p.netKbPerSec > maxNet) maxNet = p.netKbPerSec;
-      const unacc = p.unaccountedCpuPercent ?? 0;
-      sumUnacc += unacc;
-      if (unacc > maxUnacc) maxUnacc = unacc;
-    }
-
-    const pickSource = (pt: HistoryPoint): BlameProcess[] => {
-      switch (metric) {
-        case "ram":
-          return pt.topRam ?? [];
-        case "gpu":
-          return pt.topGpu ?? [];
-        case "disk":
-          return pt.topDisk ?? [];
-        case "net":
-          return pt.topNet ?? [];
-        default:
-          return pt.topCpu ?? [];
+      for (let i = 0; i < n; i++) {
+        const p = safePoints[i];
+        sumCpu += p.cpuPercent;
+        if (p.cpuPercent > maxCpu) maxCpu = p.cpuPercent;
+        sumRam += p.ramPercent;
+        if (p.ramPercent > maxRam) maxRam = p.ramPercent;
+        sumGpu += p.gpuPercent;
+        if (p.gpuPercent > maxGpu) maxGpu = p.gpuPercent;
+        const gSel = gpuSelectedSelector(p);
+        sumGpuSelected += gSel;
+        if (gSel > maxGpuSelected) maxGpuSelected = gSel;
+        sumGpu3d += p.gpuEngine3d ?? 0;
+        sumGpuCopy += p.gpuEngineCopy ?? 0;
+        sumGpuEncode += p.gpuEngineEncode ?? 0;
+        sumGpuDecode += p.gpuEngineDecode ?? 0;
+        sumDisk += p.diskMbPerSec;
+        if (p.diskMbPerSec > maxDisk) maxDisk = p.diskMbPerSec;
+        sumNet += p.netKbPerSec;
+        if (p.netKbPerSec > maxNet) maxNet = p.netKbPerSec;
+        const unacc = p.unaccountedCpuPercent ?? 0;
+        sumUnacc += unacc;
+        if (unacc > maxUnacc) maxUnacc = unacc;
       }
-    };
 
-    const procMap = new Map<
-      string,
-      {
-        pid: number;
-        name: string;
-        subtitle: string;
-        category: ProcessCategory;
-        cpuSum: number;
-        cpuMax: number;
-        gpuSum: number;
-        gpuMax: number;
-        ramSum: number;
-        ramMax: number;
-        diskSum: number;
-        diskMax: number;
-        netSum: number;
-        netMax: number;
-        netRxSum: number;
-        netTxSum: number;
-        netConnSum: number;
-        netConnMax: number;
-        netPortsMax: number;
-        seenCount: number;
-      }
-    >();
+      const pickSource = (pt: HistoryPoint): BlameProcess[] => {
+        switch (metric) {
+          case "ram":
+            return pt.topRam ?? [];
+          case "gpu":
+            return pt.topGpu ?? [];
+          case "disk":
+            return pt.topDisk ?? [];
+          case "net":
+            return pt.topNet ?? [];
+          default:
+            return pt.topCpu ?? [];
+        }
+      };
 
-    for (const pt of activePoints) {
-      for (const bp of pickSource(pt)) {
-        const key = `${bp.pid}::${bp.name}`;
-        const existing = procMap.get(key);
-        const gpu = bp.gpuPercent ?? 0;
-        const disk = bp.diskBytesPerSec ?? 0;
-        const netRx = bp.netRxBytesPerSec ?? 0;
-        const netTx = bp.netTxBytesPerSec ?? 0;
-        const netTot = netRx + netTx;
-        const netC = bp.netConnections ?? 0;
-        const netP = bp.netListeningPorts ?? 0;
+      const procMap = new Map<
+        string,
+        {
+          pid: number;
+          name: string;
+          subtitle: string;
+          category: ProcessCategory;
+          cpuSum: number;
+          cpuMax: number;
+          gpuSum: number;
+          gpuMax: number;
+          ramSum: number;
+          ramMax: number;
+          diskSum: number;
+          diskMax: number;
+          netSum: number;
+          netMax: number;
+          netRxSum: number;
+          netTxSum: number;
+          netConnSum: number;
+          netConnMax: number;
+          netPortsMax: number;
+          seenCount: number;
+        }
+      >();
 
-        if (existing) {
-          existing.cpuSum += bp.cpuPercent;
-          existing.cpuMax = Math.max(existing.cpuMax, bp.cpuPercent);
-          existing.gpuSum += gpu;
-          existing.gpuMax = Math.max(existing.gpuMax, gpu);
-          existing.ramSum += bp.memoryBytes;
-          existing.ramMax = Math.max(existing.ramMax, bp.memoryBytes);
-          existing.diskSum += disk;
-          existing.diskMax = Math.max(existing.diskMax, disk);
-          existing.netSum += netTot;
-          existing.netMax = Math.max(existing.netMax, netTot);
-          existing.netRxSum += netRx;
-          existing.netTxSum += netTx;
-          existing.netConnSum += netC;
-          existing.netConnMax = Math.max(existing.netConnMax, netC);
-          existing.netPortsMax = Math.max(existing.netPortsMax, netP);
-          existing.seenCount += 1;
-          if (!existing.subtitle && bp.subtitle) existing.subtitle = bp.subtitle;
-        } else {
-          procMap.set(key, {
-            pid: bp.pid,
-            name: bp.name,
-            subtitle: bp.subtitle,
-            category: bp.category,
-            cpuSum: bp.cpuPercent,
-            cpuMax: bp.cpuPercent,
-            gpuSum: gpu,
-            gpuMax: gpu,
-            ramSum: bp.memoryBytes,
-            ramMax: bp.memoryBytes,
-            diskSum: disk,
-            diskMax: disk,
-            netSum: netTot,
-            netMax: netTot,
-            netRxSum: netRx,
-            netTxSum: netTx,
-            netConnSum: netC,
-            netConnMax: netC,
-            netPortsMax: netP,
-            seenCount: 1,
-          });
+      for (const pt of safePoints) {
+        for (const bp of pickSource(pt)) {
+          const key = `${bp.pid}::${bp.name}`;
+          const existing = procMap.get(key);
+          const gpu = bp.gpuPercent ?? 0;
+          const disk = bp.diskBytesPerSec ?? 0;
+          const netRx = bp.netRxBytesPerSec ?? 0;
+          const netTx = bp.netTxBytesPerSec ?? 0;
+          const netTot = netRx + netTx;
+          const netC = bp.netConnections ?? 0;
+          const netP = bp.netListeningPorts ?? 0;
+
+          if (existing) {
+            existing.cpuSum += bp.cpuPercent;
+            existing.cpuMax = Math.max(existing.cpuMax, bp.cpuPercent);
+            existing.gpuSum += gpu;
+            existing.gpuMax = Math.max(existing.gpuMax, gpu);
+            existing.ramSum += bp.memoryBytes;
+            existing.ramMax = Math.max(existing.ramMax, bp.memoryBytes);
+            existing.diskSum += disk;
+            existing.diskMax = Math.max(existing.diskMax, disk);
+            existing.netSum += netTot;
+            existing.netMax = Math.max(existing.netMax, netTot);
+            existing.netRxSum += netRx;
+            existing.netTxSum += netTx;
+            existing.netConnSum += netC;
+            existing.netConnMax = Math.max(existing.netConnMax, netC);
+            existing.netPortsMax = Math.max(existing.netPortsMax, netP);
+            existing.seenCount += 1;
+            if (!existing.subtitle && bp.subtitle) existing.subtitle = bp.subtitle;
+          } else {
+            procMap.set(key, {
+              pid: bp.pid,
+              name: bp.name,
+              subtitle: bp.subtitle,
+              category: bp.category,
+              cpuSum: bp.cpuPercent,
+              cpuMax: bp.cpuPercent,
+              gpuSum: gpu,
+              gpuMax: gpu,
+              ramSum: bp.memoryBytes,
+              ramMax: bp.memoryBytes,
+              diskSum: disk,
+              diskMax: disk,
+              netSum: netTot,
+              netMax: netTot,
+              netRxSum: netRx,
+              netTxSum: netTx,
+              netConnSum: netC,
+              netConnMax: netC,
+              netPortsMax: netP,
+              seenCount: 1,
+            });
+          }
         }
       }
-    }
 
-    const aggregated: AggregatedProcess[] = Array.from(procMap.entries()).map(
-      ([key, v]) => ({
-        key,
-        pid: v.pid,
-        name: v.name,
-        subtitle: v.subtitle,
-        category: v.category,
-        avgCpu: v.cpuSum / n,
-        maxCpu: v.cpuMax,
-        avgGpu: v.gpuSum / n,
-        maxGpu: v.gpuMax,
-        avgRamBytes: v.ramSum / v.seenCount,
-        maxRamBytes: v.ramMax,
-        avgDiskBytes: v.diskSum / n,
-        maxDiskBytes: v.diskMax,
-        avgNetBytes: v.netSum / n,
-        maxNetBytes: v.netMax,
-        avgNetRxBytes: v.netRxSum / n,
-        avgNetTxBytes: v.netTxSum / n,
-        avgNetConns: v.netConnSum / n,
-        maxNetConns: v.netConnMax,
-        maxNetPorts: v.netPortsMax,
-        samples: v.seenCount,
-      })
-    );
+      const aggregated: AggregatedProcess[] = Array.from(procMap.entries()).map(
+        ([key, v]) => ({
+          key,
+          pid: v.pid,
+          name: v.name,
+          subtitle: v.subtitle,
+          category: v.category,
+          avgCpu: v.cpuSum / n,
+          maxCpu: v.cpuMax,
+          avgGpu: v.gpuSum / n,
+          maxGpu: v.gpuMax,
+          avgRamBytes: v.ramSum / v.seenCount,
+          maxRamBytes: v.ramMax,
+          avgDiskBytes: v.diskSum / n,
+          maxDiskBytes: v.diskMax,
+          avgNetBytes: v.netSum / n,
+          maxNetBytes: v.netMax,
+          avgNetRxBytes: v.netRxSum / n,
+          avgNetTxBytes: v.netTxSum / n,
+          avgNetConns: v.netConnSum / n,
+          maxNetConns: v.netConnMax,
+          maxNetPorts: v.netPortsMax,
+          samples: v.seenCount,
+        })
+      );
 
-    switch (metric) {
-      case "ram":
-        aggregated.sort(
-          (a, b) => b.avgRamBytes - a.avgRamBytes || b.maxRamBytes - a.maxRamBytes
-        );
-        break;
-      case "gpu":
-        aggregated.sort((a, b) => b.avgGpu - a.avgGpu || b.maxGpu - a.maxGpu);
-        break;
-      case "disk":
-        aggregated.sort(
-          (a, b) =>
-            b.avgDiskBytes - a.avgDiskBytes || b.maxDiskBytes - a.maxDiskBytes
-        );
-        break;
-      case "net":
-        aggregated.sort(
-          (a, b) =>
-            b.avgNetBytes - a.avgNetBytes || b.maxNetBytes - a.maxNetBytes
-        );
-        break;
-      default:
-        aggregated.sort((a, b) => b.avgCpu - a.avgCpu || b.maxCpu - a.maxCpu);
-        break;
-    }
+      switch (metric) {
+        case "ram":
+          aggregated.sort(
+            (a, b) => b.avgRamBytes - a.avgRamBytes || b.maxRamBytes - a.maxRamBytes
+          );
+          break;
+        case "gpu":
+          aggregated.sort((a, b) => b.avgGpu - a.avgGpu || b.maxGpu - a.maxGpu);
+          break;
+        case "disk":
+          aggregated.sort(
+            (a, b) =>
+              b.avgDiskBytes - a.avgDiskBytes || b.maxDiskBytes - a.maxDiskBytes
+          );
+          break;
+        case "net":
+          aggregated.sort(
+            (a, b) =>
+              b.avgNetBytes - a.avgNetBytes || b.maxNetBytes - a.maxNetBytes
+          );
+          break;
+        default:
+          aggregated.sort((a, b) => b.avgCpu - a.avgCpu || b.maxCpu - a.maxCpu);
+          break;
+      }
 
-    return {
-      count: n,
-      startMs: activePoints[0].timestampMs,
-      endMs: activePoints[n - 1].timestampMs,
-      avgCpu: sumCpu / n,
-      maxCpu,
-      avgRam: sumRam / n,
-      maxRam,
-      avgGpu: sumGpu / n,
-      maxGpu,
-      avgGpuSelected: sumGpuSelected / n,
-      maxGpuSelected,
-      avgGpu3d: sumGpu3d / n,
-      avgGpuCopy: sumGpuCopy / n,
-      avgGpuEncode: sumGpuEncode / n,
-      avgGpuDecode: sumGpuDecode / n,
-      avgDisk: sumDisk / n,
-      maxDisk,
-      avgNet: sumNet / n,
-      maxNet,
-      avgUnaccounted: sumUnacc / n,
-      maxUnaccounted: maxUnacc,
-      topProcesses: aggregated.slice(0, 5),
-      allProcesses: aggregated,
-    };
-  }, [activePoints, metric, activeGpuSeries]);
+      const startMs = safePoints[0].timestampMs;
+      const endMs = safePoints[n - 1].timestampMs;
+      const durationSec = Math.max(1, Math.round((endMs - startMs) / 1000));
+
+      return {
+        count: n,
+        durationSec,
+        startMs,
+        endMs,
+        avgCpu: sumCpu / n,
+        maxCpu,
+        avgRam: sumRam / n,
+        maxRam,
+        avgGpu: sumGpu / n,
+        maxGpu,
+        avgGpuSelected: sumGpuSelected / n,
+        maxGpuSelected,
+        avgGpu3d: sumGpu3d / n,
+        avgGpuCopy: sumGpuCopy / n,
+        avgGpuEncode: sumGpuEncode / n,
+        avgGpuDecode: sumGpuDecode / n,
+        avgDisk: sumDisk / n,
+        maxDisk,
+        avgNet: sumNet / n,
+        maxNet,
+        avgUnaccounted: sumUnacc / n,
+        maxUnaccounted: maxUnacc,
+        topProcesses: aggregated.slice(0, 5),
+        allProcesses: aggregated,
+      };
+    },
+    [metric, activeGpuSeries, snapshot.latestPoint]
+  );
+
+  const analytics = useMemo(
+    () => computeAnalytics(activePoints),
+    [computeAnalytics, activePoints]
+  );
 
   const isLiveMode = !isPinned && !hoverPoint;
 
@@ -795,22 +817,18 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
       selectedRange != null && activePoints.length > 0
         ? activePoints
         : slicedHistory;
+    // Always aggregate summary, range timestamps, and top processes over the exact exportPoints
+    const expAnalytics = computeAnalytics(exportPoints);
     const tsTag = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    const avgLabel = t("perf.avgPrefix");
 
     const extMap = {
-      json: { ext: "json", name: t("perf.export.filterJson") },
-      csv: { ext: "csv", name: t("perf.export.filterCsv") },
-      md: { ext: "md", name: t("perf.export.filterMd") },
+      json: { ext: "json" as const, name: t("perf.export.filterJson") },
+      csv: { ext: "csv" as const, name: t("perf.export.filterCsv") },
+      md: { ext: "md" as const, name: t("perf.export.filterMd") },
     }[format];
 
     try {
-      const path = await api.saveFile(
-        `spektr-performance-${metric}-${tsTag}.${extMap.ext}`,
-        extMap.name,
-        [extMap.ext]
-      );
-      if (!path) return;
-
       let content = "";
       if (format === "json") {
         content = JSON.stringify(
@@ -820,23 +838,23 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
             os: snapshot.system.osName,
             metric,
             range: {
-              startMs: analytics.startMs,
-              endMs: analytics.endMs,
+              startMs: expAnalytics.startMs,
+              endMs: expAnalytics.endMs,
               samples: exportPoints.length,
             },
             summary: {
-              avgCpu: Number(analytics.avgCpu.toFixed(2)),
-              maxCpu: Number(analytics.maxCpu.toFixed(2)),
-              avgRam: Number(analytics.avgRam.toFixed(2)),
-              maxRam: Number(analytics.maxRam.toFixed(2)),
-              avgGpu: Number(analytics.avgGpu.toFixed(2)),
-              maxGpu: Number(analytics.maxGpu.toFixed(2)),
-              avgDiskMbPerSec: Number(analytics.avgDisk.toFixed(2)),
-              maxDiskMbPerSec: Number(analytics.maxDisk.toFixed(2)),
-              avgNetKbPerSec: Number(analytics.avgNet.toFixed(2)),
-              maxNetKbPerSec: Number(analytics.maxNet.toFixed(2)),
+              avgCpu: Number(expAnalytics.avgCpu.toFixed(2)),
+              maxCpu: Number(expAnalytics.maxCpu.toFixed(2)),
+              avgRam: Number(expAnalytics.avgRam.toFixed(2)),
+              maxRam: Number(expAnalytics.maxRam.toFixed(2)),
+              avgGpu: Number(expAnalytics.avgGpu.toFixed(2)),
+              maxGpu: Number(expAnalytics.maxGpu.toFixed(2)),
+              avgDiskMbPerSec: Number(expAnalytics.avgDisk.toFixed(2)),
+              maxDiskMbPerSec: Number(expAnalytics.maxDisk.toFixed(2)),
+              avgNetKbPerSec: Number(expAnalytics.avgNet.toFixed(2)),
+              maxNetKbPerSec: Number(expAnalytics.maxNet.toFixed(2)),
             },
-            topProcesses: analytics.topProcesses,
+            topProcesses: expAnalytics.topProcesses,
             spikes: exportPoints
               .filter((p) => p.isSpike)
               .map((p) => ({
@@ -864,8 +882,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
         const header =
           "timestamp,cpu_percent,ram_percent,gpu_percent,disk_mb_s,net_kb_s,is_spike,spike_reason";
         const lines = exportPoints.map((p) => {
-          const reason = (p.spikeReason ?? "").replace(/"/g, '""');
-          return `${new Date(p.timestampMs).toISOString()},${p.cpuPercent.toFixed(2)},${p.ramPercent.toFixed(2)},${p.gpuPercent.toFixed(2)},${p.diskMbPerSec.toFixed(2)},${p.netKbPerSec.toFixed(2)},${p.isSpike},"${reason}"`;
+          return `${new Date(p.timestampMs).toISOString()},${p.cpuPercent.toFixed(2)},${p.ramPercent.toFixed(2)},${p.gpuPercent.toFixed(2)},${p.diskMbPerSec.toFixed(2)},${p.netKbPerSec.toFixed(2)},${p.isSpike},${escapeCsvCell(p.spikeReason ?? "")}`;
         });
         content = [header, ...lines].join("\n");
       } else {
@@ -873,21 +890,21 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
         const mdLines = [
           t("perf.export.mdTitle", { metric: metricConfig.label }),
           "",
-          `- **Host**: ${snapshot.system.hostname} (${snapshot.system.osName})`,
-          `- **${t("perf.export.mdRange")}**: ${formatTimeShort(analytics.startMs, language)} – ${formatTimeShort(analytics.endMs, language)} (${exportPoints.length} Samples)`,
-          `- **CPU**: Ø ${analytics.avgCpu.toFixed(1)}% / Max ${analytics.maxCpu.toFixed(1)}%`,
-          `- **RAM**: Ø ${analytics.avgRam.toFixed(1)}% / Max ${analytics.maxRam.toFixed(1)}%`,
-          `- **GPU**: Ø ${analytics.avgGpu.toFixed(1)}% / Max ${analytics.maxGpu.toFixed(1)}%`,
-          `- **Disk**: Ø ${analytics.avgDisk.toFixed(1)} MB/s / Peak ${analytics.maxDisk.toFixed(1)} MB/s`,
-          `- **${t("perf.metric.net")}**: Ø ${analytics.avgNet.toFixed(0)} KB/s / Peak ${analytics.maxNet.toFixed(0)} KB/s`,
+          `- **Host**: ${escapeMdCell(snapshot.system.hostname)} (${escapeMdCell(snapshot.system.osName)})`,
+          `- **${t("perf.export.mdRange")}**: ${formatTimeShort(expAnalytics.startMs, language)} – ${formatTimeShort(expAnalytics.endMs, language)} (${exportPoints.length} Samples)`,
+          `- **CPU**: ${avgLabel} ${expAnalytics.avgCpu.toFixed(1)}% / Max ${expAnalytics.maxCpu.toFixed(1)}%`,
+          `- **RAM**: ${avgLabel} ${expAnalytics.avgRam.toFixed(1)}% / Max ${expAnalytics.maxRam.toFixed(1)}%`,
+          `- **GPU**: ${avgLabel} ${expAnalytics.avgGpu.toFixed(1)}% / Max ${expAnalytics.maxGpu.toFixed(1)}%`,
+          `- **Disk**: ${avgLabel} ${expAnalytics.avgDisk.toFixed(1)} MB/s / Peak ${expAnalytics.maxDisk.toFixed(1)} MB/s`,
+          `- **${t("perf.metric.net")}**: ${avgLabel} ${expAnalytics.avgNet.toFixed(0)} KB/s / Peak ${expAnalytics.maxNet.toFixed(0)} KB/s`,
           "",
           t("perf.export.mdTopProcs", { metric: metricConfig.label }),
           "",
           t("perf.export.mdTableHeader"),
           "|---|---:|---:|---:|---:|",
-          ...analytics.topProcesses.map(
+          ...expAnalytics.topProcesses.map(
             (p) =>
-              `| ${p.name} | ${p.pid} | ${p.avgCpu.toFixed(1)}% | ${p.maxCpu.toFixed(1)}% | ${formatBytes(p.avgRamBytes)} |`
+              `| ${escapeMdCell(p.name)} | ${p.pid} | ${p.avgCpu.toFixed(1)}% | ${p.maxCpu.toFixed(1)}% | ${formatBytes(p.avgRamBytes)} |`
           ),
         ];
         if (spikesList.length > 0) {
@@ -897,14 +914,20 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
             "",
             ...spikesList.map(
               (s) =>
-                `- **${formatTimeShort(s.timestampMs, language)}** — ${localizeSpikeReason(s.spikeReason, language) || t("perf.export.spikeFallback")} (CPU ${s.cpuPercent.toFixed(1)}%, RAM ${s.ramPercent.toFixed(1)}%)`
+                `- **${formatTimeShort(s.timestampMs, language)}** — ${escapeMdCell(localizeSpikeReason(s.spikeReason, language) || t("perf.export.spikeFallback"))} (CPU ${s.cpuPercent.toFixed(1)}%, RAM ${s.ramPercent.toFixed(1)}%)`
             )
           );
         }
         content = mdLines.join("\n");
       }
 
-      await api.exportReport(path, content);
+      const savedPath = await api.exportReport(
+        `spektr-performance-${metric}-${tsTag}.${extMap.ext}`,
+        extMap.name,
+        extMap.ext,
+        content
+      );
+      if (!savedPath) return;
       onActionFeedback?.({
         ok: true,
         message: t("perf.export.success", { ext: extMap.ext.toUpperCase() }),
@@ -1209,8 +1232,8 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
             style={
               isPinned
                 ? {
-                    backgroundColor: `${metricConfig.color}14`,
-                    borderColor: `${metricConfig.color}44`,
+                    backgroundColor: `color-mix(in srgb, ${metricConfig.color} 10%, transparent)`,
+                    borderColor: `color-mix(in srgb, ${metricConfig.color} 32%, transparent)`,
                   }
                 : {
                     backgroundColor: "var(--bg-subtle)",
@@ -1228,7 +1251,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
                       {formatTimeShort(analytics.startMs, language)} –{" "}
                       {formatTimeShort(analytics.endMs, language)}
                     </strong>{" "}
-                    ({analytics.count}s)
+                    ({analytics.durationSec}s)
                   </>
                 ) : (
                   <>
@@ -1367,7 +1390,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
                 style={{ color: "var(--text-muted)" }}
               >
                 {isRangeMode
-                  ? `${formatTimeShort(analytics.startMs, language)} – ${formatTimeShort(analytics.endMs, language)} (${analytics.count}s)`
+                  ? `${formatTimeShort(analytics.startMs, language)} – ${formatTimeShort(analytics.endMs, language)} (${analytics.durationSec}s)`
                   : isPinned
                     ? t("perf.panel.snapshotAt", {
                         time: formatTimeShort(analytics.startMs, language),
@@ -1405,7 +1428,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
                 className="text-[10px] whitespace-nowrap truncate"
                 style={{ color: "var(--text-muted)" }}
               >
-                CPU {isRangeMode ? "(Ø / Max)" : ""}
+                CPU {isRangeMode ? `(${t("perf.avgPrefix")} / Max)` : ""}
               </div>
               <div
                 className="text-xs font-bold mt-0.5 whitespace-nowrap truncate"
@@ -1427,7 +1450,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
                 className="text-[10px] whitespace-nowrap truncate"
                 style={{ color: "var(--text-muted)" }}
               >
-                RAM {isRangeMode ? "(Ø / Max)" : ""}
+                RAM {isRangeMode ? `(${t("perf.avgPrefix")} / Max)` : ""}
               </div>
               <div
                 className="text-xs font-bold mt-0.5 whitespace-nowrap truncate"
@@ -1450,7 +1473,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
                 style={{ color: "var(--text-muted)" }}
               >
                 {metric === "gpu" ? activeGpuMeta.shortLabel : "GPU"}{" "}
-                {isRangeMode ? "(Ø / Max)" : ""}
+                {isRangeMode ? `(${t("perf.avgPrefix")} / Max)` : ""}
               </div>
               <div
                 className="text-xs font-bold mt-0.5 whitespace-nowrap truncate"
@@ -1489,7 +1512,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
                   {activeGpuSeries === "overall"
                     ? `${analytics.avgGpu3d.toFixed(0)}% · ${analytics.avgGpuCopy.toFixed(0)}% · ${analytics.avgGpuEncode.toFixed(0)}% · ${analytics.avgGpuDecode.toFixed(0)}%`
                     : isRangeMode
-                      ? `${analytics.avgGpu.toFixed(0)}% · Ø ${analytics.avgGpuSelected.toFixed(0)}%`
+                      ? `${analytics.avgGpu.toFixed(0)}% · ${t("perf.avgPrefix")} ${analytics.avgGpuSelected.toFixed(0)}%`
                       : `${analytics.avgGpu.toFixed(0)}% · ${analytics.avgGpuSelected.toFixed(0)}%`}
                 </span>
               </div>
@@ -1685,9 +1708,10 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
                   let secondaryVal = "";
                   let barPct = 4;
 
+                  const avgPrefix = t("perf.avgPrefix");
                   if (metric === "ram") {
                     primaryVal = isRangeMode
-                      ? `Ø ${formatBytes(bp.avgRamBytes)}`
+                      ? `${avgPrefix} ${formatBytes(bp.avgRamBytes)}`
                       : formatBytes(bp.avgRamBytes);
                     if (isRangeMode && bp.maxRamBytes > bp.avgRamBytes * 1.03) {
                       secondaryVal = `Peak ${formatBytes(bp.maxRamBytes)}`;
@@ -1702,7 +1726,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
                     );
                   } else if (metric === "gpu") {
                     primaryVal = isRangeMode
-                      ? `Ø ${bp.avgGpu.toFixed(1)}%`
+                      ? `${avgPrefix} ${bp.avgGpu.toFixed(1)}%`
                       : `${bp.avgGpu.toFixed(1)}%`;
                     if (isRangeMode) {
                       secondaryVal = `Peak ${bp.maxGpu.toFixed(1)}%`;
@@ -1713,7 +1737,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
                     );
                   } else if (metric === "disk") {
                     primaryVal = isRangeMode
-                      ? `Ø ${formatSpeed(bp.avgDiskBytes)}`
+                      ? `${avgPrefix} ${formatSpeed(bp.avgDiskBytes)}`
                       : formatSpeed(bp.avgDiskBytes);
                     if (isRangeMode) {
                       secondaryVal = `Peak ${formatSpeed(bp.maxDiskBytes)}`;
@@ -1724,7 +1748,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
                     );
                   } else if (metric === "net") {
                     primaryVal = isRangeMode
-                      ? `Ø ${formatSpeed(bp.avgNetBytes)}`
+                      ? `${avgPrefix} ${formatSpeed(bp.avgNetBytes)}`
                       : formatSpeed(bp.avgNetBytes);
                     if (isRangeMode) {
                       secondaryVal = `Peak ${formatSpeed(bp.maxNetBytes)}`;
@@ -1737,7 +1761,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
                     );
                   } else {
                     primaryVal = isRangeMode
-                      ? `Ø ${bp.avgCpu.toFixed(1)}%`
+                      ? `${avgPrefix} ${bp.avgCpu.toFixed(1)}%`
                       : `${bp.avgCpu.toFixed(1)}%`;
                     if (isRangeMode) {
                       secondaryVal = `Peak ${bp.maxCpu.toFixed(1)}%`;
@@ -1850,7 +1874,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
                 </span>
                 <span className="font-semibold tabular-nums shrink-0 whitespace-nowrap">
                   {isRangeMode
-                    ? `Ø ${analytics.avgUnaccounted.toFixed(1)}% · Peak ${analytics.maxUnaccounted.toFixed(0)}%`
+                    ? `${t("perf.avgPrefix")} ${analytics.avgUnaccounted.toFixed(1)}% · Peak ${analytics.maxUnaccounted.toFixed(0)}%`
                     : `${analytics.avgUnaccounted.toFixed(1)}%`}
                 </span>
               </div>

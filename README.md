@@ -9,7 +9,7 @@
 
 Designed to deliver power-user insight without visual clutter, Spektr pairs native Windows kernel telemetry with a system-aligned Fluent UI (automatic Light & Dark Mode), semantic spectral color coding, and smooth 60 fps animations — all packed into a ~1.5 MB native Windows installer.
 
-> **Current Version:** `v0.3.2`
+> **Current Version:** `v0.3.3`
 
 <!--
 ## Screenshots
@@ -58,7 +58,7 @@ Spektr works out of the box as a **standard user**. Elevating to **Administrator
 A single-glance system health Bento grid:
 - **CPU Card:** Total usage %, clock speed (GHz), core/thread count, temperature (when exposed), live sparkline, and a real-time **Per-Core Heatmap**.
 - **RAM Card:** Used/total memory, segmented Active vs. Cached/Standby bar, free memory, and Swap/Pagefile usage.
-- **GPU Card:** Adapter name, utilization %, VRAM usage bar, temperature (°C), and power draw (W) via `nvidia-smi` for NVIDIA GPUs plus native DXGI + Windows PDH counters for AMD & Intel GPUs.
+- **GPU Card:** Adapter name, utilization %, VRAM usage bar, temperature (°C), and power draw (W) via native in-process NVML (`nvml.dll`) for NVIDIA GPUs plus native DXGI + Windows PDH counters for AMD & Intel GPUs.
 - **Disk Card:** Live aggregate Read/Write throughput, sparkline, and mounted volume capacity bars.
 - **Network Card:** Live Download/Upload speeds, primary interface, open listening port count, and session totals.
 - **System / Battery & Quick Actions:** Battery percentage and AC/charging status (on laptops) or uptime & process count, plus quick shortcuts to Open Ports, File Lock Finder, and **Restart Windows Explorer**.

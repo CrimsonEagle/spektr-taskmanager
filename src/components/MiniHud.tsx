@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo } from "react";
+import React from "react";
 import {
   ArrowDown,
   ArrowsOutSimple as Maximize2,
@@ -46,14 +46,6 @@ export const MiniHud: React.FC<MiniHudProps> = React.memo(
   ({ snapshot, hudMetrics, onExitMiniHud, onOpenSettings }) => {
     const { t } = useI18n();
     const hasBattery = snapshot?.battery.hasBattery ?? false;
-    const targetHeight = useMemo(
-      () => computeMiniHudHeight(hudMetrics, hasBattery),
-      [hudMetrics, hasBattery]
-    );
-
-    useEffect(() => {
-      api.setMiniHud(true, targetHeight).catch(() => {});
-    }, [targetHeight]);
 
     const handleDrag = (e: React.MouseEvent<HTMLDivElement>) => {
       if ((e.target as HTMLElement).closest("button")) return;
@@ -156,7 +148,7 @@ export const MiniHud: React.FC<MiniHudProps> = React.memo(
               {t("hud.fullscreen")}
             </button>
             <button
-              onClick={() => api.window.close()}
+              onClick={() => api.window.close().catch(() => {})}
               className="w-6 h-6 rounded-md flex items-center justify-center cursor-pointer hover:bg-red-500 hover:text-white"
               style={{ color: "var(--text-secondary)" }}
               title={t("hud.close")}
@@ -295,7 +287,7 @@ export const MiniHud: React.FC<MiniHudProps> = React.memo(
                 style={{ color: "var(--text-secondary)" }}
                 title={`Top CPU: ${topProc.name} (${topProc.cpuPercent.toFixed(1)}%)`}
               >
-                Top: <span className="font-semibold">{topProc.name}</span>{" "}
+                {t("hud.top")}: <span className="font-semibold">{topProc.name}</span>{" "}
                 <span style={{ color: "var(--accent-cpu)" }}>
                   {topProc.cpuPercent.toFixed(0)}%
                 </span>

@@ -61,6 +61,20 @@ export const DEFAULT_SETTINGS: AppSettings = {
   },
 };
 
+function mergeBooleanConfig<T extends object>(defaults: T, raw: unknown): T {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ...defaults };
+  }
+  const src = raw as Record<string, unknown>;
+  const out = { ...defaults } as Record<string, unknown>;
+  for (const key of Object.keys(defaults)) {
+    if (typeof src[key] === "boolean") {
+      out[key] = src[key];
+    }
+  }
+  return out as T;
+}
+
 function loadInitialSettings(): AppSettings {
   try {
     const raw =
@@ -69,6 +83,9 @@ function loadInitialSettings(): AppSettings {
       const parsed = JSON.parse(raw) as Partial<AppSettings> & {
         minimizeToTray?: boolean;
       };
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return DEFAULT_SETTINGS;
+      }
       const refreshMs = VALID_REFRESH_MS.has(Number(parsed.refreshMs))
         ? (Number(parsed.refreshMs) as RefreshRateMs)
         : DEFAULT_SETTINGS.refreshMs;
@@ -95,14 +112,14 @@ function loadInitialSettings(): AppSettings {
           typeof parsed.trayCpuIcon === "boolean"
             ? parsed.trayCpuIcon
             : DEFAULT_SETTINGS.trayCpuIcon,
-        titleBarMetrics: {
-          ...DEFAULT_SETTINGS.titleBarMetrics,
-          ...(parsed.titleBarMetrics ?? {}),
-        },
-        hudMetrics: {
-          ...DEFAULT_SETTINGS.hudMetrics,
-          ...(parsed.hudMetrics ?? {}),
-        },
+        titleBarMetrics: mergeBooleanConfig(
+          DEFAULT_SETTINGS.titleBarMetrics,
+          parsed.titleBarMetrics
+        ),
+        hudMetrics: mergeBooleanConfig(
+          DEFAULT_SETTINGS.hudMetrics,
+          parsed.hudMetrics
+        ),
       };
     }
 

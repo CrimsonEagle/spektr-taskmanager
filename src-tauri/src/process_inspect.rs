@@ -60,14 +60,14 @@ impl Sha256 {
         }
 
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        for i in 0..64 {
+        for (k, &wi) in Self::K.iter().zip(w.iter()) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
             let temp1 = h
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(Self::K[i])
-                .wrapping_add(w[i]);
+                .wrapping_add(*k)
+                .wrapping_add(wi);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = s0.wrapping_add(maj);
@@ -191,7 +191,9 @@ fn query_version_info(exe_path: &str) -> (Option<String>, Option<String>, Option
     use std::ffi::c_void;
     use windows::core::{s, w};
     use windows::Win32::Foundation::FreeLibrary;
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
 
     type GetFileVersionInfoSizeWFn = unsafe extern "system" fn(*const u16, *mut u32) -> u32;
     type GetFileVersionInfoWFn =
@@ -200,7 +202,7 @@ fn query_version_info(exe_path: &str) -> (Option<String>, Option<String>, Option
         unsafe extern "system" fn(*const c_void, *const u16, *mut *mut c_void, *mut u32) -> i32;
 
     unsafe {
-        let Ok(lib) = LoadLibraryW(w!("version.dll")) else {
+        let Ok(lib) = LoadLibraryExW(w!("version.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
             return (None, None, None);
         };
 
@@ -215,14 +217,25 @@ fn query_version_info(exe_path: &str) -> (Option<String>, Option<String>, Option
             let wide_path: Vec<u16> = exe_path.encode_utf16().chain(std::iter::once(0)).collect();
             let mut handle: u32 = 0;
             let len = size_fn(wide_path.as_ptr(), &mut handle);
-            if len == 0 {
+            if len == 0 || len > 16 * 1024 * 1024 {
                 return None;
             }
 
-            let mut data = vec![0u8; len as usize];
-            if info_fn(wide_path.as_ptr(), 0, len, data.as_mut_ptr() as *mut c_void) == 0 {
+            let words = (len as usize).div_ceil(std::mem::size_of::<u64>());
+            let mut data = vec![0u64; words];
+            let data_bytes = (len as usize).min(data.len() * std::mem::size_of::<u64>());
+            if info_fn(
+                wide_path.as_ptr(),
+                0,
+                data_bytes as u32,
+                data.as_mut_ptr() as *mut c_void,
+            ) == 0
+            {
                 return None;
             }
+
+            let buf_start = data.as_ptr() as usize;
+            let buf_end = buf_start.saturating_add(data_bytes);
 
             // Read translation table (lang + codepage), fallback to US-English Unicode (040904B0)
             let trans_query: Vec<u16> = "\\VarFileInfo\\Translation"
@@ -239,9 +252,13 @@ fn query_version_info(exe_path: &str) -> (Option<String>, Option<String>, Option
             ) != 0
                 && !trans_ptr.is_null()
                 && trans_len >= 4
+                && (trans_ptr as usize) >= buf_start
+                && (trans_ptr as usize)
+                    .checked_add(4)
+                    .is_some_and(|e| e <= buf_end)
             {
-                let pair = std::slice::from_raw_parts(trans_ptr as *const u16, 2);
-                (pair[0], pair[1])
+                let p = trans_ptr as *const u16;
+                (p.read_unaligned(), p.add(1).read_unaligned())
             } else {
                 (0x0409u16, 0x04B0u16)
             };
@@ -259,10 +276,21 @@ fn query_version_info(exe_path: &str) -> (Option<String>, Option<String>, Option
                 ) != 0
                     && !val_ptr.is_null()
                     && val_len > 0
+                    && (val_ptr as usize) >= buf_start
+                    && (val_ptr as usize) < buf_end
                 {
-                    let slice = std::slice::from_raw_parts(val_ptr as *const u16, val_len as usize);
-                    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-                    let s = String::from_utf16_lossy(&slice[..end]).trim().to_string();
+                    let max_u16 = (buf_end - (val_ptr as usize)) / 2;
+                    let safe_len = (val_len as usize).min(max_u16).min(4096);
+                    let p = val_ptr as *const u16;
+                    let mut units = Vec::with_capacity(safe_len);
+                    for i in 0..safe_len {
+                        let ch = p.add(i).read_unaligned();
+                        if ch == 0 {
+                            break;
+                        }
+                        units.push(ch);
+                    }
+                    let s = String::from_utf16_lossy(&units).trim().to_string();
                     if !s.is_empty() {
                         return Some(s);
                     }
@@ -292,7 +320,9 @@ fn verify_authenticode_signature(exe_path: &str) -> (bool, String) {
     use std::ffi::c_void;
     use windows::core::{s, w, GUID};
     use windows::Win32::Foundation::{FreeLibrary, HWND};
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
 
     #[repr(C)]
     struct WinTrustFileInfo {
@@ -319,8 +349,7 @@ fn verify_authenticode_signature(exe_path: &str) -> (bool, String) {
         p_signature_settings: *mut c_void,
     }
 
-    type WinVerifyTrustFn =
-        unsafe extern "system" fn(HWND, *mut GUID, *mut c_void) -> i32;
+    type WinVerifyTrustFn = unsafe extern "system" fn(HWND, *mut GUID, *mut c_void) -> i32;
 
     const WTD_UI_NONE: u32 = 2;
     const WTD_REVOKE_NONE: u32 = 0;
@@ -338,7 +367,7 @@ fn verify_authenticode_signature(exe_path: &str) -> (bool, String) {
     );
 
     unsafe {
-        let Ok(lib) = LoadLibraryW(w!("wintrust.dll")) else {
+        let Ok(lib) = LoadLibraryExW(w!("wintrust.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
             return (false, "Prüfung nicht verfügbar".to_string());
         };
         let Some(fn_ptr) = GetProcAddress(lib, s!("WinVerifyTrust")) else {
@@ -475,7 +504,7 @@ pub fn get_process_modules_and_threads(pid: u32) -> Result<ProcessModulesThreads
         }
     }
 
-    modules.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    modules.sort_by_key(|a| a.name.to_lowercase());
 
     Ok(ProcessModulesThreads {
         modules,
@@ -537,13 +566,8 @@ pub fn get_process_env_info(pid: u32) -> Result<ProcessEnvInfo, String> {
         buffer: usize,
     }
 
-    type NtQueryInformationProcessFn = unsafe extern "system" fn(
-        HANDLE,
-        u32,
-        *mut c_void,
-        u32,
-        *mut u32,
-    ) -> i32;
+    type NtQueryInformationProcessFn =
+        unsafe extern "system" fn(HANDLE, u32, *mut c_void, u32, *mut u32) -> i32;
 
     unsafe {
         let ntdll = GetModuleHandleW(w!("ntdll.dll"))
@@ -560,7 +584,7 @@ pub fn get_process_env_info(pid: u32) -> Result<ProcessEnvInfo, String> {
             })?;
 
         let read_mem = |addr: usize, buf: &mut [u8]| -> bool {
-            if addr == 0 || buf.is_empty() {
+            if addr == 0 || buf.is_empty() || addr.checked_add(buf.len()).is_none() {
                 return false;
             }
             let mut bytes_read: usize = 0;
@@ -572,68 +596,173 @@ pub fn get_process_env_info(pid: u32) -> Result<ProcessEnvInfo, String> {
                 Some(&mut bytes_read),
             )
             .is_ok()
-                && bytes_read > 0
+                && bytes_read == buf.len()
         };
 
         let result = (|| -> Result<ProcessEnvInfo, String> {
-            let mut pbi = ProcessBasicInformation::default();
-            let mut ret_len: u32 = 0;
-            let status = nt_query(
+            // Check if target is a 32-bit WOW64 process (ProcessWow64Information = 26)
+            let mut wow64_peb: usize = 0;
+            let mut wow_ret: u32 = 0;
+            let wow_status = nt_query(
                 handle,
-                0, // ProcessBasicInformation
-                &mut pbi as *mut _ as *mut c_void,
-                std::mem::size_of::<ProcessBasicInformation>() as u32,
-                &mut ret_len,
+                26, // ProcessWow64Information
+                &mut wow64_peb as *mut _ as *mut c_void,
+                std::mem::size_of::<usize>() as u32,
+                &mut wow_ret,
             );
-            if status < 0 || pbi.peb_base_address == 0 {
-                return Err("PEB-Adresse konnte nicht ausgelesen werden.".into());
-            }
+            let is_wow64 = wow_status >= 0 && wow64_peb != 0;
 
-            // Read ProcessParameters pointer from x64 PEB (offset 0x20)
-            let mut params_ptr_bytes = [0u8; std::mem::size_of::<usize>()];
-            if !read_mem(pbi.peb_base_address + 0x20, &mut params_ptr_bytes) {
-                return Err("PEB ProcessParameters nicht lesbar.".into());
-            }
-            let params_ptr = usize::from_ne_bytes(params_ptr_bytes);
-            if params_ptr == 0 {
-                return Err("ProcessParameters ist leer.".into());
-            }
+            let (cwd, env_ptr, declared_size) = if is_wow64 {
+                #[repr(C)]
+                #[derive(Copy, Clone)]
+                struct UnicodeString32 {
+                    length: u16,
+                    max_length: u16,
+                    buffer: u32,
+                }
 
-            // Read CurrentDirectory.DosPath (offset 0x38 in x64 RTL_USER_PROCESS_PARAMETERS)
-            let mut cwd_us_bytes = [0u8; std::mem::size_of::<UnicodeString64>()];
-            let cwd = if read_mem(params_ptr + 0x38, &mut cwd_us_bytes) {
-                let us: UnicodeString64 =
-                    std::ptr::read_unaligned(cwd_us_bytes.as_ptr() as *const UnicodeString64);
-                let byte_len = (us.length as usize).min(4096);
-                if byte_len >= 2 && us.buffer != 0 {
-                    let mut raw = vec![0u8; byte_len];
-                    if read_mem(us.buffer, &mut raw) {
-                        let u16s: Vec<u16> = raw
-                            .chunks_exact(2)
-                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                            .collect();
-                        let s = utf16_to_string(&u16s).trim().to_string();
-                        if s.is_empty() { None } else { Some(s) }
+                // 32-bit PEB: ProcessParameters at +0x10 (u32)
+                let Some(pp_addr) = wow64_peb.checked_add(0x10) else {
+                    return Err("Ungültige WOW64-PEB-Adresse.".into());
+                };
+                let mut pp_bytes = [0u8; 4];
+                if !read_mem(pp_addr, &mut pp_bytes) {
+                    return Err("WOW64 PEB ProcessParameters nicht lesbar.".into());
+                }
+                let params_ptr = u32::from_ne_bytes(pp_bytes) as usize;
+                if params_ptr == 0 {
+                    return Err("ProcessParameters ist leer.".into());
+                }
+
+                // 32-bit RTL_USER_PROCESS_PARAMETERS: CurrentDirectory.DosPath at +0x24
+                let mut cwd_us_bytes = [0u8; std::mem::size_of::<UnicodeString32>()];
+                let cwd = if params_ptr
+                    .checked_add(0x24)
+                    .is_some_and(|a| read_mem(a, &mut cwd_us_bytes))
+                {
+                    let us: UnicodeString32 =
+                        std::ptr::read_unaligned(cwd_us_bytes.as_ptr() as *const UnicodeString32);
+                    let byte_len = ((us.length as usize) & !1).min(4096);
+                    if byte_len >= 2 && us.buffer != 0 {
+                        let mut raw = vec![0u8; byte_len];
+                        if read_mem(us.buffer as usize, &mut raw) {
+                            let u16s: Vec<u16> = raw
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .map(|c| u16::from_le_bytes(*c))
+                                .collect();
+                            let s = utf16_to_string(&u16s).trim().to_string();
+                            if s.is_empty() {
+                                None
+                            } else {
+                                Some(s)
+                            }
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
                 } else {
                     None
-                }
+                };
+
+                // 32-bit RTL_USER_PROCESS_PARAMETERS: Environment at +0x48 (u32)
+                let mut env_ptr_bytes = [0u8; 4];
+                let env_ptr = if params_ptr
+                    .checked_add(0x48)
+                    .is_some_and(|a| read_mem(a, &mut env_ptr_bytes))
+                {
+                    u32::from_ne_bytes(env_ptr_bytes) as usize
+                } else {
+                    0
+                };
+                (cwd, env_ptr, 0usize)
             } else {
-                None
+                let mut pbi = ProcessBasicInformation::default();
+                let mut ret_len: u32 = 0;
+                let status = nt_query(
+                    handle,
+                    0, // ProcessBasicInformation
+                    &mut pbi as *mut _ as *mut c_void,
+                    std::mem::size_of::<ProcessBasicInformation>() as u32,
+                    &mut ret_len,
+                );
+                if status < 0 || pbi.peb_base_address == 0 {
+                    return Err("PEB-Adresse konnte nicht ausgelesen werden.".into());
+                }
+
+                // Read ProcessParameters pointer from x64 PEB (offset 0x20)
+                let Some(pp_addr) = pbi.peb_base_address.checked_add(0x20) else {
+                    return Err("Ungültige PEB-Adresse.".into());
+                };
+                let mut params_ptr_bytes = [0u8; std::mem::size_of::<usize>()];
+                if !read_mem(pp_addr, &mut params_ptr_bytes) {
+                    return Err("PEB ProcessParameters nicht lesbar.".into());
+                }
+                let params_ptr = usize::from_ne_bytes(params_ptr_bytes);
+                if params_ptr == 0 {
+                    return Err("ProcessParameters ist leer.".into());
+                }
+
+                // Read CurrentDirectory.DosPath (offset 0x38 in x64 RTL_USER_PROCESS_PARAMETERS)
+                let mut cwd_us_bytes = [0u8; std::mem::size_of::<UnicodeString64>()];
+                let cwd = if params_ptr
+                    .checked_add(0x38)
+                    .is_some_and(|a| read_mem(a, &mut cwd_us_bytes))
+                {
+                    let us: UnicodeString64 =
+                        std::ptr::read_unaligned(cwd_us_bytes.as_ptr() as *const UnicodeString64);
+                    let byte_len = ((us.length as usize) & !1).min(4096);
+                    if byte_len >= 2 && us.buffer != 0 {
+                        let mut raw = vec![0u8; byte_len];
+                        if read_mem(us.buffer, &mut raw) {
+                            let u16s: Vec<u16> = raw
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .map(|c| u16::from_le_bytes(*c))
+                                .collect();
+                            let s = utf16_to_string(&u16s).trim().to_string();
+                            if s.is_empty() {
+                                None
+                            } else {
+                                Some(s)
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                // Read Environment pointer (offset 0x80) and EnvironmentSize (offset 0x3F0 on Win8+ x64)
+                let mut env_ptr_bytes = [0u8; std::mem::size_of::<usize>()];
+                let env_ptr = if params_ptr
+                    .checked_add(0x80)
+                    .is_some_and(|a| read_mem(a, &mut env_ptr_bytes))
+                {
+                    usize::from_ne_bytes(env_ptr_bytes)
+                } else {
+                    0
+                };
+
+                let mut env_size_bytes = [0u8; std::mem::size_of::<usize>()];
+                let declared_size = if params_ptr
+                    .checked_add(0x3F0)
+                    .is_some_and(|a| read_mem(a, &mut env_size_bytes))
+                {
+                    usize::from_ne_bytes(env_size_bytes)
+                } else {
+                    0
+                };
+                (cwd, env_ptr, declared_size)
             };
 
-            // Read Environment pointer (offset 0x80) and EnvironmentSize (offset 0x3F0 on Win8+ x64)
-            let mut env_ptr_bytes = [0u8; std::mem::size_of::<usize>()];
-            if !read_mem(params_ptr + 0x80, &mut env_ptr_bytes) {
-                return Ok(ProcessEnvInfo {
-                    cwd,
-                    env_vars: Vec::new(),
-                    truncated: false,
-                });
-            }
-            let env_ptr = usize::from_ne_bytes(env_ptr_bytes);
             if env_ptr == 0 {
                 return Ok(ProcessEnvInfo {
                     cwd,
@@ -642,46 +771,49 @@ pub fn get_process_env_info(pid: u32) -> Result<ProcessEnvInfo, String> {
                 });
             }
 
-            let mut env_size_bytes = [0u8; std::mem::size_of::<usize>()];
-            let declared_size = if read_mem(params_ptr + 0x3F0, &mut env_size_bytes) {
-                usize::from_ne_bytes(env_size_bytes)
-            } else {
-                0
-            };
-            let target_bytes = if declared_size >= 4 && declared_size <= MAX_ENV_BYTES {
-                declared_size
+            let target_bytes = if (4..=MAX_ENV_BYTES).contains(&declared_size) {
+                declared_size & !1
             } else {
                 64 * 1024
             };
 
-            // Read environment block in 4 KB chunks until double-null or target_bytes
+            // Read environment block clamped to 4 KB page boundaries and even UTF-16 lengths
+            // so crossing uncommitted pages never fails prematurely and UTF-16 never misaligns.
             let mut env_u16: Vec<u16> = Vec::new();
             let mut offset = 0usize;
             let mut chunk = [0u8; 4096];
             let mut reached_end = false;
             while offset < target_bytes && !reached_end {
-                let to_read = (target_bytes - offset).min(chunk.len());
+                let Some(addr) = env_ptr.checked_add(offset) else {
+                    break;
+                };
+                let page_rem = 4096 - (addr & 4095);
+                let to_read = (target_bytes - offset).min(chunk.len()).min(page_rem) & !1;
+                if to_read < 2 {
+                    break;
+                }
                 let mut bytes_read: usize = 0;
                 let ok = ReadProcessMemory(
                     handle,
-                    (env_ptr + offset) as *const c_void,
+                    addr as *const c_void,
                     chunk.as_mut_ptr() as *mut c_void,
                     to_read,
                     Some(&mut bytes_read),
                 )
                 .is_ok();
-                if !ok || bytes_read < 2 {
+                let even_bytes = bytes_read & !1;
+                if !ok || even_bytes < 2 {
                     break;
                 }
-                for pair in chunk[..bytes_read].chunks_exact(2) {
-                    let val = u16::from_le_bytes([pair[0], pair[1]]);
+                for pair in chunk[..even_bytes].as_chunks::<2>().0 {
+                    let val = u16::from_le_bytes(*pair);
                     if val == 0 && env_u16.last() == Some(&0) {
                         reached_end = true;
                         break;
                     }
                     env_u16.push(val);
                 }
-                offset += bytes_read;
+                offset = offset.saturating_add(even_bytes);
             }
 
             let mut env_vars = Vec::new();
@@ -705,7 +837,7 @@ pub fn get_process_env_info(pid: u32) -> Result<ProcessEnvInfo, String> {
                     }
                 }
             }
-            env_vars.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+            env_vars.sort_by_key(|a| a.0.to_lowercase());
 
             Ok(ProcessEnvInfo {
                 cwd,
@@ -726,4 +858,44 @@ pub fn get_process_env_info(_pid: u32) -> Result<ProcessEnvInfo, String> {
         env_vars: Vec::new(),
         truncated: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sha256_str(s: &str) -> String {
+        let mut h = Sha256::new();
+        h.update(s.as_bytes());
+        h.finalize_hex()
+    }
+
+    #[test]
+    fn sha256_matches_nist_test_vectors() {
+        assert_eq!(
+            sha256_str(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_str("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn sha256_streaming_chunks_match_single_update() {
+        let msg =
+            b"The quick brown fox jumps over the lazy dog - streaming boundary check 0123456789";
+        let mut one = Sha256::new();
+        one.update(msg);
+        let mut chunked = Sha256::new();
+        for c in msg.chunks(7) {
+            chunked.update(c);
+        }
+        assert_eq!(one.finalize_hex(), chunked.finalize_hex());
+    }
 }

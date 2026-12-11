@@ -31,6 +31,7 @@ import {
   useProcessIcons,
 } from "../hooks/useProcessIcons";
 import {
+  escapeCsvCell,
   formatBytes,
   formatSpeed,
   getCategoryMeta,
@@ -126,15 +127,16 @@ const ProcessRowItem: React.FC<ProcessRowItemProps> = React.memo(
     const ramPct =
       totalMemoryBytes > 0 ? (proc.memoryBytes / totalMemoryBytes) * 100 : 0;
 
+    const cpuHist = proc.cpuHistory ?? [];
     let maxHist = 25;
     let sumHist = 0;
-    for (let i = 0; i < proc.cpuHistory.length; i++) {
-      const v = proc.cpuHistory[i];
+    for (let i = 0; i < cpuHist.length; i++) {
+      const v = cpuHist[i];
       if (v > maxHist) maxHist = v;
       sumHist += v;
     }
     const avg30s =
-      proc.cpuHistory.length > 0 ? sumHist / proc.cpuHistory.length : proc.cpuPercent;
+      cpuHist.length > 0 ? sumHist / cpuHist.length : proc.cpuPercent;
 
     return (
       <div
@@ -219,7 +221,7 @@ const ProcessRowItem: React.FC<ProcessRowItemProps> = React.memo(
           })}
         >
           <Sparkline
-            data={proc.cpuHistory}
+            data={cpuHist}
             color={proc.cpuPercent > 25 ? "#f97316" : "var(--accent-cpu)"}
             width={44}
             height={18}
@@ -305,8 +307,8 @@ const ProcessRowItem: React.FC<ProcessRowItemProps> = React.memo(
           {netTotal >= 100 ? formatSpeed(netTotal) : "–"}
         </div>
 
-        {/* Hover Quick Actions */}
-        <div className="flex items-center justify-end gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+        {/* Hover / Focus Quick Actions */}
+        <div className="flex items-center justify-end gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
           <button
             onClick={(e) => onQuickSuspend(e, proc)}
             className="w-7 h-7 rounded-lg flex items-center justify-center cursor-pointer hover:bg-[var(--bg-surface-active)]"
@@ -513,6 +515,8 @@ export const ProcessesView: React.FC<ProcessesViewProps> = React.memo(
     // Store frozen order of keys/PIDs so values keep updating live while row positions stay rock-solid!
     const frozenFlatOrderRef = useRef<number[]>([]);
     const frozenGroupOrderRef = useRef<string[]>([]);
+    const frozenTreeOrderRef = useRef<number[]>([]);
+    const frozenGroupChildOrderRef = useRef<Map<string, number[]>>(new Map());
 
     const isOrderFrozen = manualFreeze || isHoveringTable || contextMenu !== null;
 
@@ -724,7 +728,16 @@ export const ProcessesView: React.FC<ProcessesViewProps> = React.memo(
         }
       }
 
-      roots.sort(compareProcs);
+      const sortWithFrozenTree = (list: ProcessEntry[]) => {
+        if (isOrderFrozen && frozenTreeOrderRef.current.length > 0) {
+          const idxMap = new Map(frozenTreeOrderRef.current.map((pid, i) => [pid, i]));
+          list.sort((a, b) => (idxMap.get(a.pid) ?? 999999) - (idxMap.get(b.pid) ?? 999999));
+        } else {
+          list.sort(compareProcs);
+        }
+      };
+
+      sortWithFrozenTree(roots);
       const rows: TreeRow[] = [];
       const visited = new Set<number>();
 
@@ -734,14 +747,17 @@ export const ProcessesView: React.FC<ProcessesViewProps> = React.memo(
         rows.push({ proc, depth });
         const kids = childrenMap.get(proc.pid);
         if (kids) {
-          kids.sort(compareProcs);
+          sortWithFrozenTree(kids);
           for (const k of kids) walk(k, depth + 1);
         }
       };
 
       for (const r of roots) walk(r, 0);
+      if (!isOrderFrozen) {
+        frozenTreeOrderRef.current = rows.map((r) => r.proc.pid);
+      }
       return rows;
-    }, [filtered, viewMode, compareProcs]);
+    }, [filtered, viewMode, compareProcs, isOrderFrozen]);
 
     // Unified flat display row list for virtualization across all 3 view modes
     const displayRows = useMemo<DisplayRow[]>(() => {
@@ -780,7 +796,20 @@ export const ProcessesView: React.FC<ProcessesViewProps> = React.memo(
             key: `g-${g.key}`,
           });
           if (expanded) {
-            const sortedKids = [...g.items].sort(compareProcs);
+            const sortedKids = [...g.items];
+            const frozenChildPids = frozenGroupChildOrderRef.current.get(g.key);
+            if (isOrderFrozen && frozenChildPids && frozenChildPids.length > 0) {
+              const idxMap = new Map(frozenChildPids.map((pid, i) => [pid, i]));
+              sortedKids.sort(
+                (a, b) => (idxMap.get(a.pid) ?? 999999) - (idxMap.get(b.pid) ?? 999999)
+              );
+            } else {
+              sortedKids.sort(compareProcs);
+              frozenGroupChildOrderRef.current.set(
+                g.key,
+                sortedKids.map((c) => c.pid)
+              );
+            }
             for (const child of sortedKids) {
               rows.push({
                 kind: "process",
@@ -793,7 +822,7 @@ export const ProcessesView: React.FC<ProcessesViewProps> = React.memo(
         }
       }
       return rows;
-    }, [viewMode, flatSorted, treeRows, grouped, expandedGroups, compareProcs]);
+    }, [viewMode, flatSorted, treeRows, grouped, expandedGroups, compareProcs, isOrderFrozen]);
 
     const totalHeight = displayRows.length * ROW_HEIGHT;
     const startIndex = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
@@ -820,6 +849,8 @@ export const ProcessesView: React.FC<ProcessesViewProps> = React.memo(
     const toggleSort = (field: SortField) => {
       frozenFlatOrderRef.current = [];
       frozenGroupOrderRef.current = [];
+      frozenTreeOrderRef.current = [];
+      frozenGroupChildOrderRef.current.clear();
       if (sortField === field) setSortAsc((a) => !a);
       else {
         setSortField(field);
@@ -837,8 +868,12 @@ export const ProcessesView: React.FC<ProcessesViewProps> = React.memo(
     const quickKill = useCallback(
       async (e: React.MouseEvent, pid: number) => {
         e.stopPropagation();
-        const res = await api.killProcess(pid);
-        onActionFeedback(res);
+        try {
+          const res = await api.killProcess(pid);
+          onActionFeedback(res);
+        } catch (err) {
+          onActionFeedback({ ok: false, message: String(err) });
+        }
       },
       [onActionFeedback]
     );
@@ -846,8 +881,12 @@ export const ProcessesView: React.FC<ProcessesViewProps> = React.memo(
     const quickSuspend = useCallback(
       async (e: React.MouseEvent, proc: ProcessEntry) => {
         e.stopPropagation();
-        const res = await api.setProcessSuspended(proc.pid, !proc.isSuspended);
-        onActionFeedback(res);
+        try {
+          const res = await api.setProcessSuspended(proc.pid, !proc.isSuspended);
+          onActionFeedback(res);
+        } catch (err) {
+          onActionFeedback({ ok: false, message: String(err) });
+        }
       },
       [onActionFeedback]
     );
@@ -855,20 +894,12 @@ export const ProcessesView: React.FC<ProcessesViewProps> = React.memo(
     const handleExportCsv = async () => {
       const tsTag = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
       try {
-        const path = await api.saveFile(
-          `spektr-processes-${tsTag}.csv`,
-          t("processes.csvTitle"),
-          ["csv"]
-        );
-        if (!path) return;
-
-        const escapeCsv = (val: string) => `"${val.replace(/"/g, '""')}"`;
         const header =
           "pid,name,category,cpu_percent,gpu_percent,memory_mb,disk_read_kb_s,disk_write_kb_s,net_rx_kb_s,net_tx_kb_s,status,exe_path";
         const rows = filtered.map((p) =>
           [
             p.pid,
-            escapeCsv(p.name),
+            escapeCsvCell(p.name),
             p.category,
             p.cpuPercent.toFixed(2),
             p.gpuPercent.toFixed(2),
@@ -877,11 +908,17 @@ export const ProcessesView: React.FC<ProcessesViewProps> = React.memo(
             (p.diskWriteBytesPerSec / 1024).toFixed(1),
             ((p.netRxBytesPerSec ?? 0) / 1024).toFixed(1),
             ((p.netTxBytesPerSec ?? 0) / 1024).toFixed(1),
-            escapeCsv(p.status),
-            escapeCsv(p.exePath),
+            escapeCsvCell(p.status),
+            escapeCsvCell(p.exePath),
           ].join(",")
         );
-        await api.exportReport(path, [header, ...rows].join("\n"));
+        const savedPath = await api.exportReport(
+          `spektr-processes-${tsTag}.csv`,
+          t("processes.csvTitle"),
+          "csv",
+          [header, ...rows].join("\n")
+        );
+        if (!savedPath) return;
         onActionFeedback({
           ok: true,
           message: t("processes.csvExported", { count: filtered.length }),
@@ -1080,12 +1117,18 @@ export const ProcessesView: React.FC<ProcessesViewProps> = React.memo(
                 onClick={() => {
                   frozenFlatOrderRef.current = [];
                   frozenGroupOrderRef.current = [];
+                  frozenTreeOrderRef.current = [];
+                  frozenGroupChildOrderRef.current.clear();
                   setCategoryFilter(pill.id);
                 }}
                 className="px-2.5 py-1 rounded-full text-xs font-medium transition-all cursor-pointer border tabular-nums"
                 style={{
-                  backgroundColor: active ? `${pill.color}22` : "var(--bg-surface)",
-                  borderColor: active ? `${pill.color}66` : "var(--border-subtle)",
+                  backgroundColor: active
+                    ? `color-mix(in srgb, ${pill.color} 14%, transparent)`
+                    : "var(--bg-surface)",
+                  borderColor: active
+                    ? `color-mix(in srgb, ${pill.color} 42%, transparent)`
+                    : "var(--border-subtle)",
                   color: active ? pill.color : "var(--text-secondary)",
                 }}
               >
@@ -1285,11 +1328,7 @@ export const ProcessesView: React.FC<ProcessesViewProps> = React.memo(
               onClick={() => {
                 const p = contextMenu.proc;
                 runContextAction(async () => {
-                  const newPid = await api.restartProcess(
-                    p.pid,
-                    p.exePath,
-                    p.cmdLine
-                  );
+                  const newPid = await api.restartProcess(p.pid);
                   onActionFeedback({
                     ok: true,
                     message: t("processes.ctx.restarted", {

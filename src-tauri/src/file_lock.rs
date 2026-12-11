@@ -81,13 +81,7 @@ pub fn find_file_locks(
         let mut count: u32 = 0;
         let mut reboot_reasons: u32 = 0;
 
-        let first = RmGetList(
-            session,
-            &mut needed,
-            &mut count,
-            None,
-            &mut reboot_reasons,
-        );
+        let first = RmGetList(session, &mut needed, &mut count, None, &mut reboot_reasons);
 
         let mut results = Vec::new();
         let mut seen_pids = std::collections::HashSet::new();
@@ -157,7 +151,7 @@ pub fn read_clipboard_file_path() -> Result<Option<String>, String> {
     use windows::Win32::System::DataExchange::{
         CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     };
-    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 
     const CF_UNICODETEXT: u32 = 13;
@@ -212,19 +206,40 @@ pub fn read_clipboard_file_path() -> Result<Option<String>, String> {
         if IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok() {
             if let Ok(handle) = GetClipboardData(CF_UNICODETEXT) {
                 let hglobal = HGLOBAL(handle.0);
+                let byte_size = GlobalSize(hglobal);
+                let max_u16 = (byte_size / 2).min(32_768);
                 let ptr = GlobalLock(hglobal) as *const u16;
                 if !ptr.is_null() {
+                    struct GlobalLockGuard(HGLOBAL);
+                    impl Drop for GlobalLockGuard {
+                        fn drop(&mut self) {
+                            unsafe {
+                                let _ = GlobalUnlock(self.0);
+                            }
+                        }
+                    }
+                    let _lock_guard = GlobalLockGuard(hglobal);
+
+                    let mut units = Vec::with_capacity(max_u16.min(512));
                     let mut len = 0usize;
-                    while *ptr.add(len) != 0 && len < 32_768 {
+                    while len < max_u16 {
+                        let ch = ptr.add(len).read_unaligned();
+                        if ch == 0 {
+                            break;
+                        }
+                        units.push(ch);
                         len += 1;
                     }
-                    let slice = std::slice::from_raw_parts(ptr, len);
-                    let raw = String::from_utf16_lossy(slice);
-                    let _ = GlobalUnlock(hglobal);
+                    let raw = String::from_utf16_lossy(&units);
+                    drop(_lock_guard);
 
                     if let Some(first_line) = raw.lines().map(str::trim).find(|l| !l.is_empty()) {
                         let candidate = first_line.trim_matches('"').trim();
-                        if !candidate.is_empty() && std::path::Path::new(candidate).exists() {
+                        let is_unc = candidate.starts_with(r"\\") || candidate.starts_with("//");
+                        if !candidate.is_empty()
+                            && !is_unc
+                            && std::path::Path::new(candidate).exists()
+                        {
                             return Ok(Some(candidate.to_string()));
                         }
                     }

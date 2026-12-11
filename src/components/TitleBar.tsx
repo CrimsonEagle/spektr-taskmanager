@@ -156,9 +156,13 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
     }, []);
 
     const handleToggleMax = async () => {
-      await api.window.toggleMaximize();
-      const max = await api.window.isMaximized();
-      setIsMaximized(max);
+      try {
+        await api.window.toggleMaximize();
+        const max = await api.window.isMaximized();
+        setIsMaximized(max);
+      } catch {
+        // ignore window IPC errors during teardown
+      }
     };
 
     const handleDrag = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -437,7 +441,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
           />
 
           <button
-            onClick={() => api.minimizeWindow()}
+            onClick={() => api.minimizeWindow().catch(() => {})}
             className="w-8 h-7 rounded-md flex items-center justify-center transition-colors cursor-pointer hover:bg-[var(--bg-surface-hover)]"
             style={{ color: "var(--text-secondary)" }}
             title={
@@ -461,7 +465,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(
             )}
           </button>
           <button
-            onClick={() => api.window.close()}
+            onClick={() => api.window.close().catch(() => {})}
             className="w-8 h-7 rounded-md flex items-center justify-center transition-colors cursor-pointer hover:bg-red-500 hover:text-white"
             style={{ color: "var(--text-secondary)" }}
             title={closeToTray ? t("titlebar.closeToTray") : t("titlebar.close")}

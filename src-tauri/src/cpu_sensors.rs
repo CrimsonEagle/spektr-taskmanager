@@ -39,26 +39,26 @@ mod win_impl {
         CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CR_SUCCESS,
     };
     use windows::Win32::Foundation::{
-        CloseHandle, HANDLE, INVALID_HANDLE_VALUE, RPC_E_CHANGED_MODE, WAIT_OBJECT_0,
+        CloseHandle, HANDLE, INVALID_HANDLE_VALUE, RPC_E_CHANGED_MODE, WAIT_ABANDONED,
+        WAIT_OBJECT_0,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_READ, FILE_SHARE_WRITE,
         OPEN_EXISTING,
     };
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CLSCTX_INPROC_SERVER,
+        CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CoUninitialize, CLSCTX_INPROC_SERVER,
         COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
     };
-    use windows::Win32::System::IO::DeviceIoControl;
     use windows::Win32::System::Memory::{
-        MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
+        MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, VirtualQuery, FILE_MAP_READ,
+        MEMORY_BASIC_INFORMATION,
     };
     use windows::Win32::System::Performance::{
         PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
         PdhGetFormattedCounterValue, PdhOpenQueryW, PDH_FMT_COUNTERVALUE,
         PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
     };
-    use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::System::Power::{
         EMI_CHANNEL_MEASUREMENT_DATA, EMI_METADATA_SIZE, EMI_VERSION, EMI_VERSION_V1,
         EMI_VERSION_V2, GUID_DEVICE_ENERGY_METER, IOCTL_EMI_GET_MEASUREMENT,
@@ -67,14 +67,18 @@ mod win_impl {
     use windows::Win32::System::Threading::{
         OpenMutexW, ReleaseMutex, WaitForSingleObject, SYNCHRONIZATION_ACCESS_RIGHTS,
     };
+    use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::System::Wmi::{
         IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
-        WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE,
+        WBEM_FLAG_RETURN_IMMEDIATELY,
     };
+    use windows::Win32::System::IO::DeviceIoControl;
 
     // -------------------------------------------------------------------------
     // 1. PDH Collector: Real Turbo CPU Clock, Per-Core Clocks, Thermal Zone, Power Meter
     // -------------------------------------------------------------------------
+    type PdhCpuSample = (Option<u64>, Option<u64>, Vec<u64>, Option<f32>, Option<f32>);
+
     struct PdhCpuCounters {
         query: PDH_HQUERY,
         total_perf: Option<PDH_HCOUNTER>,
@@ -84,7 +88,7 @@ mod win_impl {
         thermal_hi_prec: Option<PDH_HCOUNTER>,
         thermal_std: Option<PDH_HCOUNTER>,
         power_meter: Option<PDH_HCOUNTER>,
-        array_buf: Vec<u8>,
+        array_buf: Vec<u64>,
         cached_base_mhz: u64,
         cached_per_core_base: HashMap<(u32, u32), u64>,
         acpi_first_temp: Option<f32>,
@@ -119,16 +123,16 @@ mod win_impl {
                     }
                 };
 
-                let total_perf =
-                    add(w!("\\Processor Information(_Total)\\% Processor Performance"));
+                let total_perf = add(w!(
+                    "\\Processor Information(_Total)\\% Processor Performance"
+                ));
                 let total_base_freq =
                     add(w!("\\Processor Information(_Total)\\Processor Frequency"));
-                let per_core_perf =
-                    add(w!("\\Processor Information(*)\\% Processor Performance"));
-                let per_core_base_freq =
-                    add(w!("\\Processor Information(*)\\Processor Frequency"));
-                let thermal_hi_prec =
-                    add(w!("\\Thermal Zone Information(*)\\High Precision Temperature"));
+                let per_core_perf = add(w!("\\Processor Information(*)\\% Processor Performance"));
+                let per_core_base_freq = add(w!("\\Processor Information(*)\\Processor Frequency"));
+                let thermal_hi_prec = add(w!(
+                    "\\Thermal Zone Information(*)\\High Precision Temperature"
+                ));
                 let thermal_std = if thermal_hi_prec.is_none() {
                     add(w!("\\Thermal Zone Information(*)\\Temperature"))
                 } else {
@@ -182,54 +186,66 @@ mod win_impl {
         }
 
         fn read_array(&mut self, counter: PDH_HCOUNTER) -> Vec<(String, f64)> {
+            const PDH_MORE_DATA: u32 = 0x8000_07D2;
+            const MAX_RETRIES: usize = 3;
+
             unsafe {
                 let mut buf_size: u32 = 0;
                 let mut item_count: u32 = 0;
-                let _ = PdhGetFormattedCounterArrayW(
+                let first = PdhGetFormattedCounterArrayW(
                     counter,
                     PDH_FMT_DOUBLE,
                     &mut buf_size,
                     &mut item_count,
                     None,
                 );
-                if buf_size == 0 || item_count == 0 {
-                    return Vec::new();
-                }
-                let needed = buf_size as usize;
-                if self.array_buf.len() < needed {
-                    self.array_buf.resize(needed, 0);
-                }
-                let items_ptr = self.array_buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-                if PdhGetFormattedCounterArrayW(
-                    counter,
-                    PDH_FMT_DOUBLE,
-                    &mut buf_size,
-                    &mut item_count,
-                    Some(items_ptr),
-                ) != 0
-                {
+                if (first != 0 && first != PDH_MORE_DATA) || buf_size == 0 || item_count == 0 {
                     return Vec::new();
                 }
 
-                let items = std::slice::from_raw_parts(items_ptr, item_count as usize);
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    let d = item.FmtValue.Anonymous.doubleValue;
-                    if !d.is_finite() {
+                for _ in 0..MAX_RETRIES {
+                    let words = (buf_size as usize).div_ceil(std::mem::size_of::<u64>());
+                    if self.array_buf.len() < words {
+                        self.array_buf.resize(words, 0);
+                    }
+                    let cap_bytes = self.array_buf.len() * std::mem::size_of::<u64>();
+                    let mut req_size = cap_bytes as u32;
+                    let mut count: u32 = 0;
+                    let items_ptr = self.array_buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+                    let status = PdhGetFormattedCounterArrayW(
+                        counter,
+                        PDH_FMT_DOUBLE,
+                        &mut req_size,
+                        &mut count,
+                        Some(items_ptr),
+                    );
+                    if status == PDH_MORE_DATA && req_size > 0 {
+                        buf_size = req_size.saturating_add(1024);
                         continue;
                     }
-                    let name = item.szName.to_string().unwrap_or_default();
-                    out.push((name, d));
+                    if status != 0 {
+                        return Vec::new();
+                    }
+
+                    let max_items = cap_bytes / std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+                    let safe_count = (count as usize).min(max_items);
+                    let items = std::slice::from_raw_parts(items_ptr, safe_count);
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        let d = item.FmtValue.Anonymous.doubleValue;
+                        if !d.is_finite() {
+                            continue;
+                        }
+                        let name = item.szName.to_string().unwrap_or_default();
+                        out.push((name, d));
+                    }
+                    return out;
                 }
-                out
+                Vec::new()
             }
         }
 
-        fn sample(
-            &mut self,
-            fallback_base_mhz: u64,
-            logical_cores: usize,
-        ) -> (Option<u64>, Option<u64>, Vec<u64>, Option<f32>, Option<f32>) {
+        fn sample(&mut self, fallback_base_mhz: u64, logical_cores: usize) -> PdhCpuSample {
             unsafe {
                 if PdhCollectQueryData(self.query) != 0 {
                     return (None, None, Vec::new(), None, None);
@@ -240,7 +256,7 @@ mod win_impl {
             if self.cached_base_mhz == 0 {
                 if let Some(c) = self.total_base_freq {
                     if let Some(mhz) = self.read_scalar(c) {
-                        if mhz >= 400.0 && mhz <= 9000.0 {
+                        if (400.0..=9000.0).contains(&mhz) {
                             self.cached_base_mhz = mhz.round() as u64;
                         }
                     }
@@ -257,7 +273,7 @@ mod win_impl {
                 if let Some(c) = self.per_core_base_freq {
                     for (name, val) in self.read_array(c) {
                         if let Some(key) = parse_core_instance(&name) {
-                            if val >= 400.0 && val <= 9000.0 {
+                            if (400.0..=9000.0).contains(&val) {
                                 self.cached_per_core_base.insert(key, val.round() as u64);
                             }
                         }
@@ -266,15 +282,18 @@ mod win_impl {
             }
 
             // Real effective total CPU clock = Base * (% Processor Performance / 100)
-            let effective_mhz = self.total_perf.and_then(|c| self.read_scalar(c)).and_then(|pct| {
-                if pct > 1.0 && base_mhz > 0 {
-                    let mhz = (base_mhz as f64 * (pct / 100.0)).round() as u64;
-                    if (300..=10000).contains(&mhz) {
-                        return Some(mhz);
+            let effective_mhz = self
+                .total_perf
+                .and_then(|c| self.read_scalar(c))
+                .and_then(|pct| {
+                    if pct > 1.0 && base_mhz > 0 {
+                        let mhz = (base_mhz as f64 * (pct / 100.0)).round() as u64;
+                        if (300..=10000).contains(&mhz) {
+                            return Some(mhz);
+                        }
                     }
-                }
-                None
-            });
+                    None
+                });
 
             // Per-core real effective clocks sorted by (processor_group, core_index)
             let mut per_core_freq_mhz = Vec::new();
@@ -323,16 +342,21 @@ mod win_impl {
                         continue;
                     }
                     let lower = name.to_lowercase();
-                    let prio = if lower.contains("cpu") || lower.contains("pkg") || lower.contains("proc") {
-                        3
-                    } else if lower.contains("tz0") || lower.contains("thm") || lower.contains("acpi") {
-                        2
-                    } else {
-                        1
-                    };
+                    let prio =
+                        if lower.contains("cpu") || lower.contains("pkg") || lower.contains("proc")
+                        {
+                            3
+                        } else if lower.contains("tz0")
+                            || lower.contains("thm")
+                            || lower.contains("acpi")
+                        {
+                            2
+                        } else {
+                            1
+                        };
                     let c_f32 = (celsius * 10.0).round() as f32 / 10.0;
                     if prio > best_priority
-                        || (prio == best_priority && best_val.map_or(true, |prev| c_f32 > prev))
+                        || (prio == best_priority && best_val.is_none_or(|prev| c_f32 > prev))
                     {
                         best_priority = prio;
                         best_val = Some(c_f32);
@@ -376,16 +400,21 @@ mod win_impl {
                         continue;
                     }
                     let lower = name.to_lowercase();
-                    if lower.contains("gpu") || lower.contains("battery") || lower.contains("display") {
+                    if lower.contains("gpu")
+                        || lower.contains("battery")
+                        || lower.contains("display")
+                    {
                         continue;
                     }
-                    let prio = if lower.contains("cpu") || lower.contains("pkg") || lower.contains("proc") {
-                        3
-                    } else if lower.contains("rapl") || lower.contains("soc") {
-                        2
-                    } else {
-                        1
-                    };
+                    let prio =
+                        if lower.contains("cpu") || lower.contains("pkg") || lower.contains("proc")
+                        {
+                            3
+                        } else if lower.contains("rapl") || lower.contains("soc") {
+                            2
+                        } else {
+                            1
+                        };
                     let rounded = (watts * 10.0).round() / 10.0;
                     if prio > best_prio {
                         best_prio = prio;
@@ -522,15 +551,13 @@ mod win_impl {
                     }
                 } else {
                     let elem_size = std::mem::size_of::<EMI_CHANNEL_MEASUREMENT_DATA>();
-                    let max_channels = (bytes_ret as usize) / elem_size;
+                    let valid_bytes = (bytes_ret as usize).min(self.measure_buf.len());
+                    let max_channels = valid_bytes / elem_size;
                     for &ch in &self.selected_channels {
                         if ch >= max_channels || ch >= self.prev_samples.len() {
                             continue;
                         }
-                        let ptr = self
-                            .measure_buf
-                            .as_ptr()
-                            .add(ch * elem_size)
+                        let ptr = self.measure_buf.as_ptr().add(ch * elem_size)
                             as *const EMI_CHANNEL_MEASUREMENT_DATA;
                         let data = std::ptr::read_unaligned(ptr);
                         let cur = (data.AbsoluteEnergy, data.AbsoluteTime);
@@ -550,7 +577,11 @@ mod win_impl {
                     }
                 }
 
-                if any { Some(sum_watts) } else { None }
+                if any {
+                    Some(sum_watts)
+                } else {
+                    None
+                }
             }
         }
     }
@@ -631,7 +662,10 @@ mod win_impl {
             )
             .is_ok();
 
-            if !ver_ok || (ver.EmiVersion != EMI_VERSION_V1 as u16 && ver.EmiVersion != EMI_VERSION_V2 as u16) {
+            if !ver_ok
+                || (ver.EmiVersion != EMI_VERSION_V1 as u16
+                    && ver.EmiVersion != EMI_VERSION_V2 as u16)
+            {
                 let _ = CloseHandle(handle);
                 return None;
             }
@@ -691,8 +725,7 @@ mod win_impl {
                     let _ = CloseHandle(handle);
                     return None;
                 }
-                let ch_count =
-                    u16::from_le_bytes([meta_buf[66], meta_buf[67]]) as usize;
+                let ch_count = u16::from_le_bytes([meta_buf[66], meta_buf[67]]) as usize;
                 if ch_count == 0 || ch_count > 128 {
                     let _ = CloseHandle(handle);
                     return None;
@@ -773,8 +806,8 @@ mod win_impl {
 
     fn extract_utf16_strings_from_bytes(bytes: &[u8]) -> String {
         let mut out = String::new();
-        for chunk in bytes.chunks_exact(2) {
-            let v = u16::from_le_bytes([chunk[0], chunk[1]]);
+        for chunk in bytes.as_chunks::<2>().0 {
+            let v = u16::from_le_bytes(*chunk);
             if (0x20..=0x7E).contains(&v) {
                 out.push(v as u8 as char);
             } else if v == 0 {
@@ -900,7 +933,15 @@ mod win_impl {
             .ok();
 
             let locked = if let Some(m) = mutex {
-                WaitForSingleObject(m, 25) == WAIT_OBJECT_0
+                let wait = WaitForSingleObject(m, 25);
+                if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+                    true
+                } else {
+                    // Timeout or failure: do NOT perform a torn read without holding the mutex.
+                    let _ = CloseHandle(m);
+                    let _ = CloseHandle(map_handle);
+                    return None;
+                }
             } else {
                 false
             };
@@ -917,64 +958,106 @@ mod win_impl {
                 return None;
             }
 
+            let mut mbi = MEMORY_BASIC_INFORMATION::default();
+            let queried = VirtualQuery(
+                Some(view.Value),
+                &mut mbi,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            );
+            let region_size = if queried >= std::mem::size_of::<MEMORY_BASIC_INFORMATION>() {
+                mbi.RegionSize
+            } else {
+                0
+            };
+
             let base = view.Value as *const u8;
-            let header = std::ptr::read_unaligned(base as *const HWiNFOHeader);
+            let result = if region_size >= std::mem::size_of::<HWiNFOHeader>() {
+                let header = std::ptr::read_unaligned(base as *const HWiNFOHeader);
+                let sensor_struct_size = std::mem::size_of::<HWiNFOSensor>();
+                let reading_struct_size = std::mem::size_of::<HWiNFOReading>();
+                let sensor_stride = header.sensor_element_size as usize;
+                let reading_stride = header.entry_element_size as usize;
+                let sensor_offset = header.sensor_section_offset as usize;
+                let entry_offset = header.entry_section_offset as usize;
 
-            let result = if header.magic == HWINFO_MAGIC
-                && header.sensor_element_size as usize >= std::mem::size_of::<HWiNFOSensor>()
-                && header.entry_element_size as usize >= std::mem::size_of::<HWiNFOReading>()
-                && header.sensor_element_count <= 256
-                && header.entry_element_count <= 4096
-            {
-                let mut cpu_sensor_indices = vec![false; header.sensor_element_count as usize];
-                for i in 0..header.sensor_element_count as usize {
-                    let s_ptr = base.add(
-                        header.sensor_section_offset as usize
-                            + i * header.sensor_element_size as usize,
-                    ) as *const HWiNFOSensor;
-                    let sensor = std::ptr::read_unaligned(s_ptr);
-                    let name = cstr_bytes(&sensor.name_original).to_lowercase();
-                    if is_cpu_sensor_group(&name) {
-                        cpu_sensor_indices[i] = true;
-                    }
-                }
-
-                let mut best_temp: Option<(u8, f32)> = None;
-                let mut best_power: Option<(u8, f32)> = None;
-
-                for i in 0..header.entry_element_count as usize {
-                    let r_ptr = base.add(
-                        header.entry_section_offset as usize
-                            + i * header.entry_element_size as usize,
-                    ) as *const HWiNFOReading;
-                    let r = std::ptr::read_unaligned(r_ptr);
-                    let s_idx = r.sensor_index as usize;
-                    if s_idx >= cpu_sensor_indices.len() || !cpu_sensor_indices[s_idx] {
-                        continue;
-                    }
-                    let val = r.value;
-                    if !val.is_finite() {
-                        continue;
-                    }
-                    let label = cstr_bytes(&r.label_original).to_lowercase();
-
-                    if r.reading_type == HWINFO_TYPE_TEMP && (5.0..=125.0).contains(&val) {
-                        let prio = score_cpu_temp_label(&label);
-                        if prio > 0 && best_temp.map_or(true, |(p, _)| prio > p) {
-                            best_temp = Some((prio, ((val as f32) * 10.0).round() / 10.0));
+                if header.magic == HWINFO_MAGIC
+                    && sensor_stride >= sensor_struct_size
+                    && reading_stride >= reading_struct_size
+                    && header.sensor_element_count <= 256
+                    && header.entry_element_count <= 4096
+                {
+                    let mut cpu_sensor_indices = vec![false; header.sensor_element_count as usize];
+                    for (i, slot) in cpu_sensor_indices.iter_mut().enumerate() {
+                        let Some(off) = i
+                            .checked_mul(sensor_stride)
+                            .and_then(|d| sensor_offset.checked_add(d))
+                        else {
+                            break;
+                        };
+                        let Some(end) = off.checked_add(sensor_struct_size) else {
+                            break;
+                        };
+                        if end > region_size {
+                            break;
                         }
-                    } else if r.reading_type == HWINFO_TYPE_POWER && (0.1..=600.0).contains(&val) {
-                        let prio = score_cpu_power_label(&label);
-                        if prio > 0 && best_power.map_or(true, |(p, _)| prio > p) {
-                            best_power = Some((prio, ((val as f32) * 10.0).round() / 10.0));
+                        let s_ptr = base.add(off) as *const HWiNFOSensor;
+                        let sensor = std::ptr::read_unaligned(s_ptr);
+                        let name = cstr_bytes(&sensor.name_original).to_lowercase();
+                        if is_cpu_sensor_group(&name) {
+                            *slot = true;
                         }
                     }
-                }
 
-                let t = best_temp.map(|(_, v)| v);
-                let p = best_power.map(|(_, v)| v);
-                if t.is_some() || p.is_some() {
-                    Some((t, p))
+                    let mut best_temp: Option<(u8, f32)> = None;
+                    let mut best_power: Option<(u8, f32)> = None;
+
+                    for i in 0..header.entry_element_count as usize {
+                        let Some(off) = i
+                            .checked_mul(reading_stride)
+                            .and_then(|d| entry_offset.checked_add(d))
+                        else {
+                            break;
+                        };
+                        let Some(end) = off.checked_add(reading_struct_size) else {
+                            break;
+                        };
+                        if end > region_size {
+                            break;
+                        }
+                        let r_ptr = base.add(off) as *const HWiNFOReading;
+                        let r = std::ptr::read_unaligned(r_ptr);
+                        let s_idx = r.sensor_index as usize;
+                        if s_idx >= cpu_sensor_indices.len() || !cpu_sensor_indices[s_idx] {
+                            continue;
+                        }
+                        let val = r.value;
+                        if !val.is_finite() {
+                            continue;
+                        }
+                        let label = cstr_bytes(&r.label_original).to_lowercase();
+
+                        if r.reading_type == HWINFO_TYPE_TEMP && (5.0..=125.0).contains(&val) {
+                            let prio = score_cpu_temp_label(&label);
+                            if prio > 0 && best_temp.is_none_or(|(p, _)| prio > p) {
+                                best_temp = Some((prio, ((val as f32) * 10.0).round() / 10.0));
+                            }
+                        } else if r.reading_type == HWINFO_TYPE_POWER
+                            && (0.1..=600.0).contains(&val)
+                        {
+                            let prio = score_cpu_power_label(&label);
+                            if prio > 0 && best_power.is_none_or(|(p, _)| prio > p) {
+                                best_power = Some((prio, ((val as f32) * 10.0).round() / 10.0));
+                            }
+                        }
+                    }
+
+                    let t = best_temp.map(|(_, v)| v);
+                    let p = best_power.map(|(_, v)| v);
+                    if t.is_some() || p.is_some() {
+                        Some((t, p))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -1019,7 +1102,11 @@ mod win_impl {
     }
 
     fn score_cpu_temp_label(label: &str) -> u8 {
-        if label.contains("distance") || label.contains("limit") || label.contains("tjmax") || label.contains("throttle") {
+        if label.contains("distance")
+            || label.contains("limit")
+            || label.contains("tjmax")
+            || label.contains("throttle")
+        {
             return 0;
         }
         if label == "cpu package" || label.contains("cpu package") {
@@ -1041,7 +1128,13 @@ mod win_impl {
     }
 
     fn score_cpu_power_label(label: &str) -> u8 {
-        if label.contains("limit") || label.contains("pl1") || label.contains("pl2") || label.contains("dram") || label.contains("gt") || label.contains("gpu") {
+        if label.contains("limit")
+            || label.contains("pl1")
+            || label.contains("pl2")
+            || label.contains("dram")
+            || label.contains("gt")
+            || label.contains("gpu")
+        {
             return 0;
         }
         if label.contains("cpu package power") || label == "cpu package" {
@@ -1062,13 +1155,40 @@ mod win_impl {
     // -------------------------------------------------------------------------
     // 4. LibreHardwareMonitor / OpenHardwareMonitor WMI Reader (optional)
     // -------------------------------------------------------------------------
+    struct ComInitGuard {
+        initialized: bool,
+    }
+
+    impl Drop for ComInitGuard {
+        fn drop(&mut self) {
+            if self.initialized {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
     struct WmiHwMonitor {
-        services: IWbemServices,
+        services: Option<IWbemServices>,
         source_name: &'static str,
+        com_initialized: bool,
     }
 
     // SAFETY: Created and used exclusively on the single telemetry worker thread (COM MTA).
     unsafe impl Send for WmiHwMonitor {}
+
+    impl Drop for WmiHwMonitor {
+        fn drop(&mut self) {
+            // Release COM interface BEFORE uninitializing COM on this thread.
+            self.services = None;
+            if self.com_initialized {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
 
     impl WmiHwMonitor {
         fn try_connect() -> Option<Self> {
@@ -1077,6 +1197,9 @@ mod win_impl {
                 if hr.is_err() && hr != RPC_E_CHANGED_MODE {
                     return None;
                 }
+                let mut guard = ComInitGuard {
+                    initialized: hr.is_ok(),
+                };
 
                 let locator: IWbemLocator =
                     CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -1105,9 +1228,12 @@ mod win_impl {
                             None,
                             EOAC_NONE,
                         );
+                        let com_initialized = guard.initialized;
+                        guard.initialized = false;
                         return Some(Self {
-                            services: svc,
+                            services: Some(svc),
                             source_name: label,
+                            com_initialized,
                         });
                     }
                 }
@@ -1117,12 +1243,12 @@ mod win_impl {
 
         fn query_cpu(&self) -> Option<(Option<f32>, Option<f32>)> {
             unsafe {
+                let services = self.services.as_ref()?;
                 let query = BSTR::from(
                     "SELECT Name, SensorType, Value, Identifier FROM Sensor WHERE SensorType='Temperature' OR SensorType='Power'",
                 );
                 let wql = BSTR::from("WQL");
-                let enumerator = self
-                    .services
+                let enumerator = services
                     .ExecQuery(
                         &wql,
                         &query,
@@ -1138,7 +1264,8 @@ mod win_impl {
                 loop {
                     let mut objs = [None; 1];
                     let mut returned = 0u32;
-                    let hr = enumerator.Next(WBEM_INFINITE, &mut objs, &mut returned);
+                    // Bounded 1500ms timeout prevents WMI stalls from hanging telemetry.
+                    let hr = enumerator.Next(1500, &mut objs, &mut returned);
                     if hr.is_err() || returned == 0 {
                         break;
                     }
@@ -1147,24 +1274,35 @@ mod win_impl {
                     };
                     saw_any_row = true;
 
-                    let ident = get_wmi_string(&obj, w!("Identifier")).unwrap_or_default().to_lowercase();
-                    if !(ident.contains("cpu") || ident.contains("intelcpu") || ident.contains("amdcpu")) {
+                    let ident = get_wmi_string(&obj, w!("Identifier"))
+                        .unwrap_or_default()
+                        .to_lowercase();
+                    if !(ident.contains("cpu")
+                        || ident.contains("intelcpu")
+                        || ident.contains("amdcpu"))
+                    {
                         continue;
                     }
                     let sensor_type = get_wmi_string(&obj, w!("SensorType")).unwrap_or_default();
-                    let name = get_wmi_string(&obj, w!("Name")).unwrap_or_default().to_lowercase();
+                    let name = get_wmi_string(&obj, w!("Name"))
+                        .unwrap_or_default()
+                        .to_lowercase();
                     let Some(val) = get_wmi_f32(&obj, w!("Value")) else {
                         continue;
                     };
 
-                    if sensor_type.eq_ignore_ascii_case("Temperature") && (5.0..=125.0).contains(&val) {
+                    if sensor_type.eq_ignore_ascii_case("Temperature")
+                        && (5.0..=125.0).contains(&val)
+                    {
                         let prio = score_cpu_temp_label(&name);
-                        if prio > 0 && best_temp.map_or(true, |(p, _)| prio > p) {
+                        if prio > 0 && best_temp.is_none_or(|(p, _)| prio > p) {
                             best_temp = Some((prio, (val * 10.0).round() / 10.0));
                         }
-                    } else if sensor_type.eq_ignore_ascii_case("Power") && (0.1..=600.0).contains(&val) {
+                    } else if sensor_type.eq_ignore_ascii_case("Power")
+                        && (0.1..=600.0).contains(&val)
+                    {
                         let prio = score_cpu_power_label(&name);
-                        if prio > 0 && best_power.map_or(true, |(p, _)| prio > p) {
+                        if prio > 0 && best_power.is_none_or(|(p, _)| prio > p) {
                             best_power = Some((prio, (val * 10.0).round() / 10.0));
                         }
                     }
@@ -1187,7 +1325,11 @@ mod win_impl {
             return None;
         }
         let s = var.to_string();
-        if s.is_empty() { None } else { Some(s) }
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
     }
 
     unsafe fn get_wmi_f32(
@@ -1259,9 +1401,10 @@ mod win_impl {
             let emi_power = self.emi.sample_cpu_watts();
 
             // 3. Poll HWiNFO Shared Memory (fast) or LibreHardwareMonitor WMI (every 2 ticks)
-            let poll_ext = self.tick == 1 || self.tick % 2 == 0;
+            let poll_ext = self.tick == 1 || self.tick.is_multiple_of(2);
             if poll_ext {
-                let try_hwinfo = self.hwinfo_active || self.tick == 1 || self.tick % 15 == 0;
+                let try_hwinfo =
+                    self.hwinfo_active || self.tick == 1 || self.tick.is_multiple_of(15);
                 let mut got_hwinfo = false;
                 if try_hwinfo {
                     if let Some((t, p)) = read_hwinfo_cpu_sensors() {
@@ -1276,7 +1419,7 @@ mod win_impl {
                 }
 
                 if !got_hwinfo {
-                    if self.wmi_hw.is_none() && (self.tick % 30 == 0) {
+                    if self.wmi_hw.is_none() && self.tick.is_multiple_of(30) {
                         self.wmi_hw = WmiHwMonitor::try_connect();
                     }
                     if let Some(ref wmi) = self.wmi_hw {
@@ -1362,9 +1505,15 @@ mod tests {
     fn collector_initializes_and_samples_without_panicking() {
         let mut c = CpuSensorCollector::new();
         let reading = c.sample(3400, 8);
-        assert!(reading.effective_freq_mhz.map_or(true, |f| (300..=10000).contains(&f)));
-        assert!(reading.temperature_c.map_or(true, |t| (5.0..=125.0).contains(&t)));
-        assert!(reading.power_watts.map_or(true, |w| (0.1..=600.0).contains(&w)));
+        assert!(reading
+            .effective_freq_mhz
+            .is_none_or(|f| (300..=10000).contains(&f)));
+        assert!(reading
+            .temperature_c
+            .is_none_or(|t| (5.0..=125.0).contains(&t)));
+        assert!(reading
+            .power_watts
+            .is_none_or(|w| (0.1..=600.0).contains(&w)));
     }
 
     #[test]

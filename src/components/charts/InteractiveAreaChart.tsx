@@ -120,6 +120,13 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
       const [hoverIdx, setHoverIdx] = useState<number | null>(null);
       const [dragAnchorIdx, setDragAnchorIdx] = useState<number | null>(null);
       const [dragCurrentIdx, setDragCurrentIdx] = useState<number | null>(null);
+      const dragCurrentIdxRef = useRef<number | null>(null);
+      dragCurrentIdxRef.current = dragCurrentIdx;
+      const entriesRef = useRef<DownsampledEntry[]>([]);
+      const selectedRangeRef = useRef<TimeRange | null>(selectedRange);
+      selectedRangeRef.current = selectedRange;
+      const onSelectRangeRef = useRef(onSelectRange);
+      onSelectRangeRef.current = onSelectRange;
       const [chartWidth, setChartWidth] = useState<number>(920);
       const [chartHeight, setChartHeight] = useState<number>(height);
 
@@ -176,10 +183,11 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
         const sampled = downsampleHistory(data, valueSelector);
         let maxObserved = 0;
         for (let i = 0; i < sampled.length; i++) {
-          if (sampled[i].val > maxObserved) maxObserved = sampled[i].val;
+          const v = sampled[i].val;
+          if (Number.isFinite(v) && v > maxObserved) maxObserved = v;
         }
         const cMax =
-          maxValue != null
+          maxValue != null && Number.isFinite(maxValue)
             ? maxValue
             : Math.max(10, Math.ceil((maxObserved * 1.2) / 10) * 10);
 
@@ -194,7 +202,7 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
           };
         }
 
-        const denom = cMax || 1;
+        const denom = cMax > 0 ? cMax : 1;
         const stepX = sampled.length > 1 ? plotW / (sampled.length - 1) : plotW;
         const pts: { x: number; y: number; val: number }[] = new Array(
           sampled.length
@@ -205,11 +213,12 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
 
         for (let i = 0; i < sampled.length; i++) {
           const entry = sampled[i];
+          const safeVal = Number.isFinite(entry.val) ? entry.val : 0;
           const x = padLeft + (sampled.length > 1 ? i * stepX : plotW);
           const norm =
-            entry.val <= 0 ? 0 : entry.val >= denom ? 1 : entry.val / denom;
+            safeVal <= 0 ? 0 : safeVal >= denom ? 1 : safeVal / denom;
           const y = padTop + plotH - norm * plotH;
-          pts[i] = { x, y, val: entry.val };
+          pts[i] = { x, y, val: safeVal };
           const sx = x.toFixed(1);
           const sy = y.toFixed(1);
           polyParts[i] = `${sx},${sy}`;
@@ -251,27 +260,31 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
         [entries.length, plotW, width]
       );
 
-      // Finish drag cleanly even if mouse is released outside SVG
+      entriesRef.current = entries;
+
+      // Finish drag cleanly even if mouse is released outside SVG (stable listener — no 60Hz re-binds)
       useEffect(() => {
         if (dragAnchorIdx === null) return;
         const handleWindowUp = () => {
           const a = dragAnchorIdx;
-          const b = dragCurrentIdx ?? dragAnchorIdx;
+          const b = dragCurrentIdxRef.current ?? dragAnchorIdx;
           const startIdx = Math.min(a, b);
           const endIdx = Math.max(a, b);
-          const startPt = entries[startIdx]?.point;
-          const endPt = entries[endIdx]?.point;
+          const curEntries = entriesRef.current;
+          const startPt = curEntries[startIdx]?.point;
+          const endPt = curEntries[endIdx]?.point;
+          const curSel = selectedRangeRef.current;
 
           if (startPt && endPt) {
             if (
               startIdx === endIdx &&
-              selectedRange &&
-              selectedRange.startMs === startPt.timestampMs &&
-              selectedRange.endMs === endPt.timestampMs
+              curSel &&
+              curSel.startMs === startPt.timestampMs &&
+              curSel.endMs === endPt.timestampMs
             ) {
-              onSelectRange(null);
+              onSelectRangeRef.current(null);
             } else {
-              onSelectRange({
+              onSelectRangeRef.current({
                 startMs: startPt.timestampMs,
                 endMs: endPt.timestampMs,
               });
@@ -284,7 +297,7 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
 
         window.addEventListener("mouseup", handleWindowUp);
         return () => window.removeEventListener("mouseup", handleWindowUp);
-      }, [dragAnchorIdx, dragCurrentIdx, entries, selectedRange, onSelectRange]);
+      }, [dragAnchorIdx]);
 
       const handleMouseEnter = () => {
         updateCachedRect();
@@ -694,7 +707,7 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
                 <span
                   className="text-[10px] px-1.5 py-0.5 rounded font-semibold"
                   style={{
-                    backgroundColor: `${color}22`,
+                    backgroundColor: `color-mix(in srgb, ${color} 15%, transparent)`,
                     color,
                   }}
                 >

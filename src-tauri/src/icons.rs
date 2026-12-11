@@ -60,7 +60,9 @@ fn cache() -> &'static Mutex<IconCache> {
 
 pub fn get_process_icons(paths: Vec<String>) -> HashMap<String, String> {
     let mut result = HashMap::new();
-    let mut missing = Vec::new();
+    // Deduplicate cache misses by lowercase key so duplicate paths in the same batch
+    // only invoke SHGetFileInfoW / GDI / PNG encoding once.
+    let mut missing_by_key: HashMap<String, Vec<String>> = HashMap::new();
 
     if let Ok(mut guard) = cache().lock() {
         for path in paths {
@@ -74,22 +76,24 @@ pub fn get_process_icons(paths: Vec<String>) -> HashMap<String, String> {
                     result.insert(path, uri);
                 }
             } else {
-                missing.push((path, key));
+                missing_by_key.entry(key).or_default().push(path);
             }
         }
     }
 
-    // Extract missing icons outside the cache lock
-    let mut extracted = Vec::with_capacity(missing.len());
-    for (orig_path, key) in missing {
-        let uri = extract_icon_data_uri(&orig_path);
-        extracted.push((orig_path, key, uri));
+    // Extract unique missing icons outside the cache lock
+    let mut extracted = Vec::with_capacity(missing_by_key.len());
+    for (key, orig_paths) in missing_by_key {
+        let uri = orig_paths.first().and_then(|p| extract_icon_data_uri(p));
+        extracted.push((key, orig_paths, uri));
     }
 
     if let Ok(mut guard) = cache().lock() {
-        for (orig_path, key, uri) in extracted {
+        for (key, orig_paths, uri) in extracted {
             if let Some(ref u) = uri {
-                result.insert(orig_path, u.clone());
+                for orig_path in orig_paths {
+                    result.insert(orig_path, u.clone());
+                }
             }
             guard.insert(key, uri);
         }
@@ -191,7 +195,7 @@ fn extract_icon_data_uri(exe_path: &str) -> Option<String> {
             }
 
             // If all alpha values are 0 (legacy non-alpha icon), derive alpha from hbmMask
-            let has_alpha = bgra.chunks_exact(4).any(|px| px[3] != 0);
+            let has_alpha = bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
             if !has_alpha && !hbm_mask.is_invalid() {
                 let mut mask_bgra = vec![0u8; pixel_bytes];
                 let mask_lines = GetDIBits(
@@ -204,12 +208,17 @@ fn extract_icon_data_uri(exe_path: &str) -> Option<String> {
                     DIB_RGB_COLORS,
                 );
                 if mask_lines > 0 {
-                    for (px, mpx) in bgra.chunks_exact_mut(4).zip(mask_bgra.chunks_exact(4)) {
+                    for (px, mpx) in bgra
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(mask_bgra.as_chunks::<4>().0.iter())
+                    {
                         // In AND mask: white (0xFF) = transparent, black (0x00) = opaque
                         px[3] = if mpx[0] == 0 { 255 } else { 0 };
                     }
                 } else {
-                    for px in bgra.chunks_exact_mut(4) {
+                    for px in bgra.as_chunks_mut::<4>().0 {
                         px[3] = 255;
                     }
                 }
@@ -219,7 +228,7 @@ fn extract_icon_data_uri(exe_path: &str) -> Option<String> {
 
             // Convert BGRA -> RGBA
             let mut rgba = bgra;
-            for px in rgba.chunks_exact_mut(4) {
+            for px in rgba.as_chunks_mut::<4>().0 {
                 px.swap(0, 2);
             }
 
@@ -348,4 +357,36 @@ fn base64_encode(input: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crc32_and_adler32_match_standard_vectors() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(adler32(b"Wikipedia"), 0x11E6_0398);
+    }
+
+    #[test]
+    fn base64_encode_matches_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn encode_stored_png_produces_valid_signature_and_chunks() {
+        // 2x2 solid RGBA image
+        let rgba = [255u8, 0, 0, 255].repeat(4);
+        let png = encode_stored_png(2, 2, &rgba);
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(u32::from_be_bytes([png[16], png[17], png[18], png[19]]), 2);
+        assert_eq!(u32::from_be_bytes([png[20], png[21], png[22], png[23]]), 2);
+        assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+    }
 }

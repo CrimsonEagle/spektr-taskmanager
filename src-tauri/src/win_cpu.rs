@@ -42,7 +42,7 @@ pub struct WinCpuSampler {
     #[cfg(windows)]
     nt_query: Option<NtQuerySystemInformationFn>,
     #[cfg(windows)]
-    nt_buffer: Vec<u8>,
+    nt_buffer: Vec<u64>,
 }
 
 impl WinCpuSampler {
@@ -60,7 +60,7 @@ impl WinCpuSampler {
             #[cfg(windows)]
             nt_query,
             #[cfg(windows)]
-            nt_buffer: vec![0u8; 512 * 1024],
+            nt_buffer: vec![0u64; (512 * 1024) / std::mem::size_of::<u64>()],
         };
         let _ = s.sample();
         s
@@ -77,12 +77,7 @@ impl WinCpuSampler {
         let mut f_user = FILETIME::default();
 
         let sys_ok = unsafe {
-            GetSystemTimes(
-                Some(&mut f_idle),
-                Some(&mut f_kernel),
-                Some(&mut f_user),
-            )
-            .is_ok()
+            GetSystemTimes(Some(&mut f_idle), Some(&mut f_kernel), Some(&mut f_user)).is_ok()
         };
 
         let now_ft = unsafe {
@@ -170,8 +165,8 @@ impl WinCpuSampler {
             } else if p.create_time > 0
                 && (p.create_time as u64) >= prev_wall.saturating_sub(5_000_000)
             {
-                let cpu = ((p.total_time as f64 / delta_total_sys as f64) * 100.0)
-                    .clamp(0.0, 100.0) as f32;
+                let cpu = ((p.total_time as f64 / delta_total_sys as f64) * 100.0).clamp(0.0, 100.0)
+                    as f32;
                 (
                     cpu,
                     (p.read_bytes as f64 / elapsed_secs) as u64,
@@ -289,7 +284,10 @@ fn resolve_nt_query_system_information() -> Option<NtQuerySystemInformationFn> {
     unsafe {
         let ntdll = GetModuleHandleW(w!("ntdll.dll")).ok()?;
         let proc_ptr = GetProcAddress(ntdll, s!("NtQuerySystemInformation"))?;
-        Some(std::mem::transmute(proc_ptr))
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            NtQuerySystemInformationFn,
+        >(proc_ptr))
     }
 }
 
@@ -306,37 +304,46 @@ impl WinCpuSampler {
         };
 
         unsafe {
+            let valid_bytes: usize;
             loop {
+                let buf_bytes = self.nt_buffer.len() * std::mem::size_of::<u64>();
                 let mut ret_len: u32 = 0;
                 let status = nt_query(
                     SYSTEM_PROCESS_INFORMATION_CLASS,
                     self.nt_buffer.as_mut_ptr() as *mut c_void,
-                    self.nt_buffer.len() as u32,
+                    buf_bytes as u32,
                     &mut ret_len,
                 );
 
                 if status == STATUS_INFO_LENGTH_MISMATCH {
-                    let next_size = (ret_len as usize).max(self.nt_buffer.len() * 2) + 65536;
-                    if next_size > 64 * 1024 * 1024 {
+                    let next_bytes = (ret_len as usize).max(buf_bytes * 2) + 65536;
+                    if next_bytes > 64 * 1024 * 1024 {
                         return Vec::new();
                     }
-                    self.nt_buffer.resize(next_size, 0);
+                    let next_words = next_bytes.div_ceil(std::mem::size_of::<u64>());
+                    self.nt_buffer.resize(next_words, 0);
                     continue;
                 }
 
                 if status < 0 {
                     return Vec::new();
                 }
+                valid_bytes = if ret_len > 0 {
+                    (ret_len as usize).min(buf_bytes)
+                } else {
+                    buf_bytes
+                };
                 break;
             }
 
             let mut results = Vec::with_capacity(512);
             let mut offset: usize = 0;
             let min_size = std::mem::size_of::<NtSystemProcessInformation>();
+            let base = self.nt_buffer.as_ptr() as *const u8;
 
-            while offset + min_size <= self.nt_buffer.len() {
+            while offset.saturating_add(min_size) <= valid_bytes {
                 let entry =
-                    &*(self.nt_buffer.as_ptr().add(offset) as *const NtSystemProcessInformation);
+                    std::ptr::read_unaligned(base.add(offset) as *const NtSystemProcessInformation);
                 let pid = entry.unique_process_id as u32;
                 let user_t = entry.user_time.max(0) as u64;
                 let kernel_t = entry.kernel_time.max(0) as u64;
@@ -354,7 +361,13 @@ impl WinCpuSampler {
                 if entry.next_entry_offset == 0 {
                     break;
                 }
-                offset = offset.saturating_add(entry.next_entry_offset as usize);
+                let Some(next_offset) = offset.checked_add(entry.next_entry_offset as usize) else {
+                    break;
+                };
+                if next_offset <= offset {
+                    break;
+                }
+                offset = next_offset;
             }
 
             results

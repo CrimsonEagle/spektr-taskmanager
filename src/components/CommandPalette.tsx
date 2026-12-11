@@ -117,8 +117,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           secondaryAction: {
             label: "Kill",
             run: async () => {
-              const res = await api.killProcess(p.pid);
-              onActionFeedback(res);
+              try {
+                const res = await api.killProcess(p.pid);
+                onActionFeedback(res);
+              } catch (err) {
+                onActionFeedback({ ok: false, message: String(err) });
+              }
               onClose();
             },
           },
@@ -157,8 +161,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         secondaryAction: {
           label: "Kill",
           run: async () => {
-            const res = await api.killProcess(p.pid);
-            onActionFeedback(res);
+            try {
+              const res = await api.killProcess(p.pid);
+              onActionFeedback(res);
+            } catch (err) {
+              onActionFeedback({ ok: false, message: String(err) });
+            }
             onClose();
           },
         },
@@ -236,8 +244,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         icon: <RefreshCw className="w-4 h-4 text-amber-500" />,
         run: async () => {
           onClose();
-          const res = await api.restartExplorer();
-          onActionFeedback(res);
+          try {
+            const res = await api.restartExplorer();
+            onActionFeedback(res);
+          } catch (err) {
+            onActionFeedback({ ok: false, message: String(err) });
+          }
         },
       },
       {
@@ -356,6 +368,14 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     setSelectedIndex(0);
   }, [query]);
 
+  useEffect(() => {
+    const onWinKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onWinKey);
+    return () => window.removeEventListener("keydown", onWinKey);
+  }, [onClose]);
+
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Escape") {
       onClose();
@@ -387,6 +407,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       }}
     >
           <motion.div
+            role="dialog"
+            aria-modal="true"
+            aria-label={t("palette.placeholder")}
             initial={{ opacity: 0, y: -14, scale: 0.97 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -10, scale: 0.97 }}

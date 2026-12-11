@@ -158,7 +158,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(
 
     const updateAutostart = async (
       nextEnabled: boolean,
-      nextMode: AutostartMode
+      nextMode: AutostartMode,
+      rollbackMode?: AutostartMode
     ) => {
       if (autostartBusy || adminBusy) return;
       setAutostartBusy(true);
@@ -182,6 +183,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(
             : t("settings.autostart.disabledToast"),
         });
       } catch (err) {
+        if (rollbackMode) {
+          setAutostartMode(rollbackMode);
+        }
         onActionFeedback?.({
           ok: false,
           message: t("settings.autostart.errorToast", { err: String(err) }),
@@ -225,9 +229,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(
     };
 
     const handleSelectAutostartMode = (mode: AutostartMode) => {
+      const prevMode = autostartMode;
       setAutostartMode(mode);
       if (autostartEnabled) {
-        updateAutostart(true, mode);
+        updateAutostart(true, mode, prevMode);
       }
     };
 
@@ -255,6 +260,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(
         }}
       >
         <motion.div
+          role="dialog"
+          aria-modal="true"
+          aria-label={t("settings.title")}
           initial={{ opacity: 0, y: -12, scale: 0.97 }}
           animate={{ opacity: 1, y: 0, scale: 1 }}
           exit={{ opacity: 0, y: -8, scale: 0.97 }}

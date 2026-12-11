@@ -17,8 +17,8 @@ pub struct RuleStore {
     file_path: Option<PathBuf>,
     rules: Vec<ProcessRule>,
     by_name: HashMap<String, ProcessRule>,
-    applied_pids: HashSet<(String, u32)>,
-    alert_cooldowns: HashMap<(String, u32), Instant>,
+    applied_pids: HashSet<(String, u32, u64)>,
+    alert_cooldowns: HashMap<(String, u32, u64), Instant>,
 }
 
 impl RuleStore {
@@ -79,7 +79,7 @@ impl RuleStore {
         }
 
         // Reset applied state for this rule so updated settings take effect
-        self.applied_pids.retain(|(rid, _)| rid != &rule.id);
+        self.applied_pids.retain(|(rid, _, _)| rid != &rule.id);
 
         if let Some(existing) = self.rules.iter_mut().find(|r| r.id == rule.id) {
             *existing = rule;
@@ -94,24 +94,33 @@ impl RuleStore {
 
     pub fn delete_rule(&mut self, id: &str) -> Result<Vec<ProcessRule>, String> {
         self.rules.retain(|r| r.id != id);
-        self.applied_pids.retain(|(rid, _)| rid != id);
-        self.alert_cooldowns.retain(|(rid, _), _| rid != id);
+        self.applied_pids.retain(|(rid, _, _)| rid != id);
+        self.alert_cooldowns.retain(|(rid, _, _), _| rid != id);
         self.rebuild_index();
         self.persist()?;
         Ok(self.rules.clone())
     }
 
     /// Evaluates active rules against the current process list.
+    /// Keys tracking state by `(rule_id, pid, start_time)` to prevent PID-reuse bugs.
     /// Zero overhead when no enabled rules exist.
-    pub fn evaluate(&mut self, processes: &[ProcessEntry]) -> Vec<RuleAlertEvent> {
+    pub fn evaluate(
+        &mut self,
+        processes: &[ProcessEntry],
+        pid_start_times: &HashMap<u32, u64>,
+    ) -> Vec<RuleAlertEvent> {
         if self.by_name.is_empty() {
             return Vec::new();
         }
 
-        let active_pids: HashSet<u32> = processes.iter().map(|p| p.pid).collect();
-        self.applied_pids.retain(|(_, pid)| active_pids.contains(pid));
+        let active_keys: HashSet<(u32, u64)> = processes
+            .iter()
+            .map(|p| (p.pid, pid_start_times.get(&p.pid).copied().unwrap_or(0)))
+            .collect();
+        self.applied_pids
+            .retain(|(_, pid, st)| active_keys.contains(&(*pid, *st)));
         self.alert_cooldowns
-            .retain(|(_, pid), _| active_pids.contains(pid));
+            .retain(|(_, pid, st), _| active_keys.contains(&(*pid, *st)));
 
         let self_pid = std::process::id();
         let now = Instant::now();
@@ -127,8 +136,9 @@ impl RuleStore {
                 continue;
             };
 
-            // Apply priority / eco_mode / affinity_mask once per newly seen PID
-            let applied_key = (rule.id.clone(), proc_.pid);
+            let start_time = pid_start_times.get(&proc_.pid).copied().unwrap_or(0);
+            // Apply priority / eco_mode / affinity_mask once per newly seen (PID, start_time)
+            let applied_key = (rule.id.clone(), proc_.pid, start_time);
             if !self.applied_pids.contains(&applied_key) {
                 if let Some(ref prio) = rule.priority {
                     if !prio.is_empty() {
@@ -146,13 +156,13 @@ impl RuleStore {
                 self.applied_pids.insert(applied_key.clone());
             }
 
-            // Evaluate alert thresholds with 60s cooldown per (rule_id, pid)
+            // Evaluate alert thresholds with 60s cooldown per (rule_id, pid, start_time)
             let mut trigger_msg: Option<String> = None;
             if let Some(cpu_limit) = rule.alert_cpu_pct {
                 if cpu_limit > 0.0 && proc_.cpu_percent >= cpu_limit {
                     trigger_msg = Some(format!(
-                        "{} (PID {}) überschreitet CPU-Limit: {:.1}% (Limit {:.0}%)",
-                        proc_.name, proc_.pid, proc_.cpu_percent, cpu_limit
+                        "CPU {:.1}% (Limit {:.0}%)",
+                        proc_.cpu_percent, cpu_limit
                     ));
                 }
             }
@@ -160,10 +170,8 @@ impl RuleStore {
                 if let Some(ram_limit_mb) = rule.alert_ram_mb {
                     let ram_mb = proc_.memory_bytes / (1024 * 1024);
                     if ram_limit_mb > 0 && ram_mb >= ram_limit_mb {
-                        trigger_msg = Some(format!(
-                            "{} (PID {}) überschreitet RAM-Limit: {} MB (Limit {} MB)",
-                            proc_.name, proc_.pid, ram_mb, ram_limit_mb
-                        ));
+                        trigger_msg =
+                            Some(format!("RAM {} MB (Limit {} MB)", ram_mb, ram_limit_mb));
                     }
                 }
             }
@@ -188,5 +196,76 @@ impl RuleStore {
         }
 
         alerts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_proc(pid: u32, name: &str, cpu: f32, mem_mb: u64) -> ProcessEntry {
+        ProcessEntry {
+            pid,
+            parent_pid: None,
+            name: name.to_string(),
+            group_key: name.to_string(),
+            subtitle: String::new(),
+            category: "app".to_string(),
+            cpu_percent: cpu,
+            gpu_percent: 0.0,
+            memory_bytes: mem_mb * 1024 * 1024,
+            disk_read_bytes_per_sec: 0,
+            disk_write_bytes_per_sec: 0,
+            total_disk_read_bytes: 0,
+            total_disk_write_bytes: 0,
+            net_rx_bytes_per_sec: 0,
+            net_tx_bytes_per_sec: 0,
+            status: "Run".to_string(),
+            is_suspended: false,
+            is_efficiency_mode: false,
+            run_time_seconds: 10,
+            exe_path: String::new(),
+            cmd_line: String::new(),
+            handle_count: None,
+            thread_count: None,
+        }
+    }
+
+    #[test]
+    fn rule_store_crud_and_pid_reuse_cooldown() {
+        let mut store = RuleStore::load(None);
+        let rule = ProcessRule {
+            id: "r1".to_string(),
+            process_name: "demo.exe".to_string(),
+            enabled: true,
+            priority: None,
+            eco_mode: None,
+            affinity_mask: None,
+            alert_cpu_pct: Some(50.0),
+            alert_ram_mb: None,
+        };
+        store.save_rule(rule).expect("save rule");
+        assert_eq!(store.list().len(), 1);
+
+        let procs = vec![sample_proc(4242, "demo.exe", 82.5, 100)];
+        let mut starts = HashMap::new();
+        starts.insert(4242u32, 1000u64);
+
+        // First evaluation triggers alert (without repeating process name in message)
+        let alerts1 = store.evaluate(&procs, &starts);
+        assert_eq!(alerts1.len(), 1);
+        assert!(!alerts1[0].message.contains("demo.exe"));
+
+        // Second evaluation with same (pid, start_time) is suppressed by cooldown
+        let alerts2 = store.evaluate(&procs, &starts);
+        assert!(alerts2.is_empty());
+
+        // Reused PID with a new start_time MUST trigger a fresh alert
+        starts.insert(4242u32, 2000u64);
+        let alerts3 = store.evaluate(&procs, &starts);
+        assert_eq!(alerts3.len(), 1);
+
+        store.delete_rule("r1").expect("delete rule");
+        assert!(store.list().is_empty());
     }
 }

@@ -6,6 +6,13 @@ const MAX_ICON_CACHE = 200;
 // Module-global LRU cache (Map preserves insertion order; re-inserting refreshes recency)
 const iconCache = new Map<string, string | null>();
 const inflightPaths = new Set<string>();
+const subscribers = new Set<() => void>();
+
+function notifySubscribers() {
+  for (const cb of subscribers) {
+    cb();
+  }
+}
 
 function normalizeIconUri(raw: string): string {
   if (!raw) return "";
@@ -43,6 +50,16 @@ export function getCachedProcessIcon(exePath: string): string | null | undefined
 export function useProcessIcons(exePaths: string[]): number {
   const [version, setVersion] = useState(0);
 
+  // Subscribe to cache completion notifications so parallel consumers sharing
+  // in-flight paths always re-render once icons arrive.
+  useEffect(() => {
+    const bump = () => setVersion((v) => v + 1);
+    subscribers.add(bump);
+    return () => {
+      subscribers.delete(bump);
+    };
+  }, []);
+
   // Build a stable key from only the missing paths to avoid unnecessary effect runs
   const missing: string[] = [];
   const seen = new Set<string>();
@@ -59,7 +76,6 @@ export function useProcessIcons(exePaths: string[]): number {
     const batch = missingKey.split("\0").filter(Boolean);
     if (batch.length === 0) return;
 
-    let active = true;
     for (const p of batch) inflightPaths.add(p);
 
     api
@@ -70,18 +86,14 @@ export function useProcessIcons(exePaths: string[]): number {
           const raw = result?.[p];
           setCachedIcon(p, raw ? normalizeIconUri(raw) : null);
         }
-        if (active) setVersion((v) => v + 1);
+        notifySubscribers();
       })
       .catch(() => {
+        // Do NOT permanently cache null on transient IPC errors; allow future retry.
         for (const p of batch) {
           inflightPaths.delete(p);
-          setCachedIcon(p, null);
         }
       });
-
-    return () => {
-      active = false;
-    };
   }, [missingKey]);
 
   return version;

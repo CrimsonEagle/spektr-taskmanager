@@ -147,7 +147,7 @@ export interface ProcessEntry {
   cmdLine: string;
   handleCount: number | null;
   threadCount: number | null;
-  cpuHistory: number[];
+  cpuHistory?: number[];
 }
 
 export interface BlameProcess {
@@ -272,8 +272,8 @@ export interface CpuCoreInfo {
 
 export interface ProcessAffinityInfo {
   pid: number;
-  processMask: number;
-  systemMask: number;
+  processMask: string;
+  systemMask: string;
   cores: CpuCoreInfo[];
   hasHybridCores: boolean;
 }
@@ -320,7 +320,7 @@ export interface ProcessRule {
   enabled: boolean;
   priority?: string | null;
   ecoMode?: boolean | null;
-  affinityMask?: number | null;
+  affinityMask?: string | null;
   alertCpuPct?: number | null;
   alertRamMb?: number | null;
 }

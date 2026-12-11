@@ -13,39 +13,85 @@ mod imp {
     use std::mem::size_of;
     use std::sync::Mutex;
     use std::thread::JoinHandle;
-    use windows::core::{w, PCWSTR};
+    use windows::core::{w, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
         CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, FALSE,
         HANDLE, HLOCAL, WAIT_ABANDONED, WAIT_OBJECT_0,
     };
     use windows::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
     };
-    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+        TOKEN_USER,
+    };
     use windows::Win32::System::Threading::{
-        CreateEventW, CreateMutexW, OpenEventW, ReleaseMutex, SetEvent, WaitForMultipleObjects,
-        WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE,
+        CreateEventW, CreateMutexW, GetCurrentProcess, OpenEventW, OpenMutexW, OpenProcessToken,
+        ReleaseMutex, SetEvent, WaitForMultipleObjects, WaitForSingleObject, EVENT_MODIFY_STATE,
+        INFINITE, SYNCHRONIZATION_SYNCHRONIZE,
     };
     use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
 
     const MUTEX_NAME: PCWSTR = w!("Local\\SpektrTaskmanager_SingleInstance_Mutex");
     const WAKE_EVENT_NAME: PCWSTR = w!("Local\\SpektrTaskmanager_ShowWindow_Event");
 
-    /// DACL: Allow Authenticated Users full access within this interactive session (`Local\`).
-    /// SACL: Low Mandatory Integrity Label so non-elevated launches can signal an elevated instance.
-    const CROSS_INTEGRITY_SDDL: PCWSTR = w!("D:(A;;GA;;;AU)S:(ML;;NW;;;LW)");
+    fn current_user_sid() -> Option<String> {
+        unsafe {
+            let mut token = HANDLE::default();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+                return None;
+            }
+            let mut needed = 0u32;
+            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+            if needed < size_of::<TOKEN_USER>() as u32 {
+                let _ = CloseHandle(token);
+                return None;
+            }
+            let words = (needed as usize).div_ceil(size_of::<u64>());
+            let mut buf = vec![0u64; words];
+            let ok = GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                (buf.len() * size_of::<u64>()) as u32,
+                &mut needed,
+            );
+            let _ = CloseHandle(token);
+            if ok.is_err() || (needed as usize) < size_of::<TOKEN_USER>() {
+                return None;
+            }
+            let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+            let mut sid_pwstr = PWSTR::null();
+            if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_pwstr).is_err()
+                || sid_pwstr.is_null()
+            {
+                return None;
+            }
+            let res = sid_pwstr.to_string().ok();
+            let _ = LocalFree(Some(HLOCAL(sid_pwstr.0 as *mut core::ffi::c_void)));
+            res
+        }
+    }
 
-    struct PermissiveSecurity {
+    struct ScopedSecurity {
         sd: PSECURITY_DESCRIPTOR,
         sa: SECURITY_ATTRIBUTES,
     }
 
-    impl PermissiveSecurity {
-        fn new() -> Option<Self> {
+    impl ScopedSecurity {
+        /// Builds a least-privilege SDDL restricted to the current user SID (or fallback
+        /// Owner Rights) at Medium Integrity (`ME`) so Medium-integrity launches can signal
+        /// an elevated High-integrity instance while blocking Low-integrity sandboxes and
+        /// other users.
+        fn new(access_mask_hex: &str) -> Option<Self> {
+            let sid = current_user_sid().unwrap_or_else(|| "OW".to_string());
+            let sddl = format!("D:(A;;{access_mask_hex};;;{sid})S:(ML;;NW;;;ME)");
+            let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
             let mut sd = PSECURITY_DESCRIPTOR::default();
             let ok = unsafe {
                 ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    CROSS_INTEGRITY_SDDL,
+                    PCWSTR(wide.as_ptr()),
                     SDDL_REVISION_1,
                     &mut sd,
                     None,
@@ -67,7 +113,7 @@ mod imp {
         }
     }
 
-    impl Drop for PermissiveSecurity {
+    impl Drop for ScopedSecurity {
         fn drop(&mut self) {
             if !self.sd.0.is_null() {
                 unsafe {
@@ -110,11 +156,29 @@ mod imp {
         is_handoff: bool,
         silent_if_running: bool,
     ) -> AcquireResult {
-        let sec = PermissiveSecurity::new();
-        let sa_ptr = sec.as_ref().map(|s| s.as_ptr());
+        // Mutex: SYNCHRONIZE (0x00100000) | MUTEX_MODIFY_STATE (0x00000001)
+        let mutex_sec = ScopedSecurity::new("0x00100001");
+        let mutex_sa_ptr = mutex_sec.as_ref().map(|s| s.as_ptr());
+        // Wake Event: SYNCHRONIZE (0x00100000) | EVENT_MODIFY_STATE (0x00000002)
+        let event_sec = ScopedSecurity::new("0x00100002");
+        let event_sa_ptr = event_sec.as_ref().map(|s| s.as_ptr());
 
         unsafe {
-            let mutex_res = CreateMutexW(sa_ptr, true, mutex_name);
+            let mut mutex_res = CreateMutexW(mutex_sa_ptr, true, mutex_name);
+            if let Err(ref e) = mutex_res {
+                if e.code() == ERROR_ACCESS_DENIED.to_hresult() && is_handoff {
+                    // Wait on the existing mutex using minimal SYNCHRONIZE rights, then re-create.
+                    if let Ok(existing) = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, mutex_name)
+                    {
+                        let wait = WaitForSingleObject(existing, 5000);
+                        let _ = CloseHandle(existing);
+                        if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+                            mutex_res = CreateMutexW(mutex_sa_ptr, true, mutex_name);
+                        }
+                    }
+                }
+            }
+
             let (mutex_handle, already_exists) = match mutex_res {
                 Ok(h) => {
                     let exists = GetLastError() == ERROR_ALREADY_EXISTS;
@@ -154,7 +218,7 @@ mod imp {
                 }
             }
 
-            let wake_event = CreateEventW(sa_ptr, false, false, wake_event_name)
+            let wake_event = CreateEventW(event_sa_ptr, false, false, wake_event_name)
                 .map(|h| h.0 as isize)
                 .unwrap_or(0);
             let stop_event = CreateEventW(None, true, false, PCWSTR::null())

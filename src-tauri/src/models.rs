@@ -194,8 +194,6 @@ pub struct ProcessEntry {
     pub cmd_line: String,
     pub handle_count: Option<u32>,
     pub thread_count: Option<u32>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub cpu_history: Vec<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -325,11 +323,109 @@ pub struct CpuCoreInfo {
     pub is_p_core: bool,
 }
 
+pub fn parse_u64_mask(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16)
+            .map_err(|_| format!("Ungültige Hex-Affinitätsmaske: {trimmed}"))
+    } else {
+        trimmed
+            .parse::<u64>()
+            .map_err(|_| format!("Ungültige Affinitätsmaske: {trimmed}"))
+    }
+}
+
+mod serde_u64_as_str {
+    use super::parse_u64_mask;
+    use serde::{de, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(val: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&val.to_string())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+        struct MaskVisitor;
+        impl<'de> de::Visitor<'de> for MaskVisitor {
+            type Value = u64;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a 64-bit unsigned integer or decimal/hex string")
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<u64, E> {
+                Ok(v)
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<u64, E> {
+                u64::try_from(v).map_err(|_| E::custom("negative mask"))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<u64, E> {
+                parse_u64_mask(v).map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_any(MaskVisitor)
+    }
+}
+
+mod serde_opt_u64_as_str {
+    use super::parse_u64_mask;
+    use serde::{de, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(val: &Option<u64>, serializer: S) -> Result<S::Ok, S::Error> {
+        match val {
+            Some(v) => serializer.serialize_some(&v.to_string()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u64>, D::Error> {
+        struct OptMaskVisitor;
+        impl<'de> de::Visitor<'de> for OptMaskVisitor {
+            type Value = Option<u64>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("null, a 64-bit unsigned integer, or a decimal/hex string")
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Option<u64>, E> {
+                Ok(None)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Option<u64>, E> {
+                Ok(None)
+            }
+            fn visit_some<D2: Deserializer<'de>>(
+                self,
+                deserializer: D2,
+            ) -> Result<Option<u64>, D2::Error> {
+                super::serde_u64_as_str::deserialize(deserializer).map(Some)
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Option<u64>, E> {
+                Ok(Some(v))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Option<u64>, E> {
+                u64::try_from(v)
+                    .map(Some)
+                    .map_err(|_| E::custom("negative mask"))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Option<u64>, E> {
+                if v.trim().is_empty() {
+                    Ok(None)
+                } else {
+                    parse_u64_mask(v).map(Some).map_err(E::custom)
+                }
+            }
+        }
+        deserializer.deserialize_any(OptMaskVisitor)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessAffinityInfo {
     pub pid: u32,
+    #[serde(with = "serde_u64_as_str")]
     pub process_mask: u64,
+    #[serde(with = "serde_u64_as_str")]
     pub system_mask: u64,
     pub cores: Vec<CpuCoreInfo>,
     pub has_hybrid_cores: bool,
@@ -389,6 +485,7 @@ pub struct ProcessRule {
     pub enabled: bool,
     pub priority: Option<String>,
     pub eco_mode: Option<bool>,
+    #[serde(default, with = "serde_opt_u64_as_str")]
     pub affinity_mask: Option<u64>,
     pub alert_cpu_pct: Option<f32>,
     pub alert_ram_mb: Option<u64>,
@@ -420,4 +517,34 @@ pub struct AutostartConfig {
 pub struct AdminPreferenceResult {
     pub always_run_as_admin: bool,
     pub autostart: AutostartConfig,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn affinity_masks_roundtrip_full_64bit_without_precision_loss() {
+        let info = ProcessAffinityInfo {
+            pid: 123,
+            process_mask: u64::MAX,
+            system_mask: 0xFFFF_FFFF_FFFF_FFFF,
+            cores: Vec::new(),
+            has_hybrid_cores: false,
+        };
+        let json = serde_json::to_string(&info).expect("serialize");
+        assert!(json.contains("\"18446744073709551615\""));
+        let decoded: ProcessAffinityInfo = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded.process_mask, u64::MAX);
+        assert_eq!(decoded.system_mask, u64::MAX);
+
+        // Also accepts hex strings and legacy numeric values
+        assert_eq!(parse_u64_mask("0xFFFFFFFFFFFFFFFF").unwrap(), u64::MAX);
+        assert_eq!(parse_u64_mask("255").unwrap(), 255);
+        let legacy_rule: ProcessRule = serde_json::from_str(
+            r#"{"id":"1","processName":"a.exe","enabled":true,"affinityMask":15}"#,
+        )
+        .expect("legacy numeric mask");
+        assert_eq!(legacy_rule.affinity_mask, Some(15));
+    }
 }

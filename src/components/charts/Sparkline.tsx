@@ -25,11 +25,13 @@ export const Sparkline: React.FC<SparklineProps> = React.memo(
       let observedMax = 10;
       if (maxValue == null) {
         for (let i = 0; i < points.length; i++) {
-          if (points[i] > observedMax) observedMax = points[i];
+          const val = points[i];
+          if (Number.isFinite(val) && val > observedMax) observedMax = val;
         }
       }
-      const computedMax = maxValue != null ? maxValue : observedMax * 1.15;
-      const denom = computedMax || 1;
+      const computedMax =
+        maxValue != null && Number.isFinite(maxValue) ? maxValue : observedMax * 1.15;
+      const denom = computedMax > 0 ? computedMax : 1;
 
       const padY = 2.5;
       const usableH = height - padY * 2;
@@ -42,7 +44,8 @@ export const Sparkline: React.FC<SparklineProps> = React.memo(
 
       for (let i = 0; i < points.length; i++) {
         const x = points.length > 1 ? i * stepX : width;
-        const v = points[i];
+        const rawV = points[i];
+        const v = Number.isFinite(rawV) ? rawV : 0;
         const norm = v <= 0 ? 0 : v >= denom ? 1 : v / denom;
         const y = height - padY - norm * usableH;
         const sx = x.toFixed(1);

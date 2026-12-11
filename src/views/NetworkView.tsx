@@ -63,6 +63,8 @@ export const NetworkView: React.FC<NetworkViewProps> = React.memo(({
       if (mountedRef.current) {
         setConnections(list);
       }
+    } catch (err) {
+      console.error("Failed to fetch network connections:", err);
     } finally {
       if (mountedRef.current) {
         setLoading(false);
@@ -134,15 +136,19 @@ export const NetworkView: React.FC<NetworkViewProps> = React.memo(({
 
   const killPortOwner = async (e: React.MouseEvent, pid: number) => {
     e.stopPropagation();
-    const res = await api.killProcess(pid);
-    onActionFeedback(res);
-    if (killTimerRef.current !== null) {
-      window.clearTimeout(killTimerRef.current);
+    try {
+      const res = await api.killProcess(pid);
+      onActionFeedback(res);
+      if (killTimerRef.current !== null) {
+        window.clearTimeout(killTimerRef.current);
+      }
+      killTimerRef.current = window.setTimeout(() => {
+        killTimerRef.current = null;
+        fetchConnections();
+      }, 300);
+    } catch (err) {
+      onActionFeedback({ ok: false, message: String(err) });
     }
-    killTimerRef.current = window.setTimeout(() => {
-      killTimerRef.current = null;
-      fetchConnections();
-    }, 300);
   };
 
   const handleCloseTcp = async (
@@ -522,7 +528,7 @@ export const NetworkView: React.FC<NetworkViewProps> = React.memo(({
                       c.remoteAddr.includes(".") && (
                         <button
                           onClick={(e) => handleCloseTcp(e, c)}
-                          className="opacity-0 group-hover:opacity-100 px-1.5 py-1 rounded-lg text-[10px] font-semibold flex items-center gap-0.5 cursor-pointer transition-opacity whitespace-nowrap"
+                          className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 px-1.5 py-1 rounded-lg text-[10px] font-semibold flex items-center gap-0.5 cursor-pointer transition-opacity whitespace-nowrap"
                           style={{
                             backgroundColor: "var(--accent-disk-soft)",
                             color: "var(--accent-disk)",
@@ -536,7 +542,7 @@ export const NetworkView: React.FC<NetworkViewProps> = React.memo(({
                     {c.pid > 4 && (
                       <button
                         onClick={(e) => killPortOwner(e, c.pid)}
-                        className="opacity-0 group-hover:opacity-100 px-2 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-opacity whitespace-nowrap"
+                        className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 px-2 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-opacity whitespace-nowrap"
                         style={{
                           backgroundColor: "var(--accent-danger-soft)",
                           color: "var(--accent-danger)",
@@ -554,6 +560,21 @@ export const NetworkView: React.FC<NetworkViewProps> = React.memo(({
                 </div>
               );
             })
+          )}
+          {!loading && filtered.length > 250 && (
+            <div
+              className="px-4 py-2.5 text-center text-[11px] tabular-nums border-t"
+              style={{
+                borderColor: "var(--border-subtle)",
+                backgroundColor: "var(--bg-subtle)",
+                color: "var(--text-muted)",
+              }}
+            >
+              {t("common.truncatedNotice", {
+                shown: 250,
+                total: filtered.length,
+              })}
+            </div>
           )}
         </div>
       </div>

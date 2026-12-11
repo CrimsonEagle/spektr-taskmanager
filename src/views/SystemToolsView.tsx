@@ -110,20 +110,24 @@ export const SystemToolsView: React.FC<SystemToolsViewProps> = React.memo(
       try {
         const items = await api.getStartupEntries();
         setStartupItems(items);
+      } catch (err) {
+        onActionFeedback({ ok: false, message: String(err) });
       } finally {
         setStartupLoading(false);
       }
-    }, []);
+    }, [onActionFeedback]);
 
     const loadServices = useCallback(async () => {
       setServicesLoading(true);
       try {
         const list = await api.getServices();
         setServices(list);
+      } catch (err) {
+        onActionFeedback({ ok: false, message: String(err) });
       } finally {
         setServicesLoading(false);
       }
-    }, []);
+    }, [onActionFeedback]);
 
     const loadRules = useCallback(async () => {
       setRulesLoading(true);
@@ -213,22 +217,30 @@ export const SystemToolsView: React.FC<SystemToolsViewProps> = React.memo(
 
     const handleToggleStartup = async (entry: StartupEntry) => {
       if (entry.location === "Task Scheduler") return;
-      const res = await api.toggleStartupEntry(
-        entry.name,
-        entry.registrySubkey,
-        !entry.enabled
-      );
-      onActionFeedback(res);
-      if (res.ok) loadStartup();
+      try {
+        const res = await api.toggleStartupEntry(
+          entry.name,
+          entry.registrySubkey,
+          !entry.enabled
+        );
+        onActionFeedback(res);
+        if (res.ok) loadStartup();
+      } catch (err) {
+        onActionFeedback({ ok: false, message: String(err) });
+      }
     };
 
     const handleControlService = async (
       name: string,
       action: "start" | "stop" | "restart"
     ) => {
-      const res = await api.controlService(name, action);
-      onActionFeedback(res);
-      scheduleTimer(loadServices, 500);
+      try {
+        const res = await api.controlService(name, action);
+        onActionFeedback(res);
+        scheduleTimer(loadServices, 500);
+      } catch (err) {
+        onActionFeedback({ ok: false, message: String(err) });
+      }
     };
 
     const handleServiceStartType = async (
@@ -257,18 +269,26 @@ export const SystemToolsView: React.FC<SystemToolsViewProps> = React.memo(
     };
 
     const handlePickAndCheckFile = useCallback(async () => {
-      const picked = await api.pickFile();
-      if (picked) {
-        setFilePath(picked);
-        runFileLockCheck(picked);
+      try {
+        const picked = await api.pickFile();
+        if (picked) {
+          setFilePath(picked);
+          runFileLockCheck(picked);
+        }
+      } catch (err) {
+        onActionFeedback({ ok: false, message: String(err) });
       }
-    }, [runFileLockCheck]);
+    }, [runFileLockCheck, onActionFeedback]);
 
     const handlePickAndCheckFolder = async () => {
-      const picked = await api.pickFolder();
-      if (picked) {
-        setFilePath(picked);
-        runFileLockCheck(picked);
+      try {
+        const picked = await api.pickFolder();
+        if (picked) {
+          setFilePath(picked);
+          runFileLockCheck(picked);
+        }
+      } catch (err) {
+        onActionFeedback({ ok: false, message: String(err) });
       }
     };
 
@@ -327,10 +347,14 @@ export const SystemToolsView: React.FC<SystemToolsViewProps> = React.memo(
       const parsedCpu = ruleAlertCpu.trim() ? Number(ruleAlertCpu) : null;
       const parsedRam = ruleAlertRam.trim() ? Number(ruleAlertRam) : null;
 
+      const existingRule = editingRuleId
+        ? rules.find((r) => r.id === editingRuleId)
+        : undefined;
+
       const rule: ProcessRule = {
         id: editingRuleId ?? `rule-${Date.now()}`,
         processName: procName,
-        enabled: true,
+        enabled: existingRule ? existingRule.enabled : true,
         priority: rulePriority || null,
         ecoMode:
           ruleEcoMode === "on"
@@ -338,7 +362,7 @@ export const SystemToolsView: React.FC<SystemToolsViewProps> = React.memo(
             : ruleEcoMode === "off"
               ? false
               : null,
-        affinityMask: null,
+        affinityMask: existingRule ? (existingRule.affinityMask ?? null) : null,
         alertCpuPct:
           parsedCpu != null && Number.isFinite(parsedCpu) && parsedCpu > 0
             ? parsedCpu
@@ -734,6 +758,13 @@ export const SystemToolsView: React.FC<SystemToolsViewProps> = React.memo(
                   >
                     {t("tools.services.loading")}
                   </div>
+                ) : filteredServices.length === 0 ? (
+                  <div
+                    className="p-8 text-center text-xs"
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    {t("tools.services.empty")}
+                  </div>
                 ) : (
                   filteredServices.slice(0, 250).map((svc) => {
                     const normalizedStartType =
@@ -871,6 +902,21 @@ export const SystemToolsView: React.FC<SystemToolsViewProps> = React.memo(
                       </div>
                     );
                   })
+                )}
+                {!servicesLoading && filteredServices.length > 250 && (
+                  <div
+                    className="px-4 py-2.5 text-center text-[11px] tabular-nums border-t"
+                    style={{
+                      borderColor: "var(--border-subtle)",
+                      backgroundColor: "var(--bg-subtle)",
+                      color: "var(--text-muted)",
+                    }}
+                  >
+                    {t("common.truncatedNotice", {
+                      shown: 250,
+                      total: filteredServices.length,
+                    })}
+                  </div>
                 )}
               </div>
             </div>
@@ -1098,12 +1144,19 @@ export const SystemToolsView: React.FC<SystemToolsViewProps> = React.memo(
                           </button>
                           <button
                             onClick={async () => {
-                              const res = await api.killProcess(lock.pid);
-                              onActionFeedback(res);
-                              scheduleTimer(
-                                () => runFileLockCheck(filePath),
-                                400
-                              );
+                              try {
+                                const res = await api.killProcess(lock.pid);
+                                onActionFeedback(res);
+                                scheduleTimer(
+                                  () => runFileLockCheck(filePath),
+                                  400
+                                );
+                              } catch (err) {
+                                onActionFeedback({
+                                  ok: false,
+                                  message: String(err),
+                                });
+                              }
                             }}
                             className="px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 cursor-pointer"
                             style={{
@@ -1343,7 +1396,18 @@ export const SystemToolsView: React.FC<SystemToolsViewProps> = React.memo(
                                 color: "var(--accent-cpu)",
                               }}
                             >
-                              Prio: {rule.priority}
+                              {t("tools.rules.priority")}:{" "}
+                              {rule.priority === "idle"
+                                ? t("tools.rules.prio.idle")
+                                : rule.priority === "below_normal"
+                                  ? t("tools.rules.prio.belowNormal")
+                                  : rule.priority === "normal"
+                                    ? t("tools.rules.prio.normal")
+                                    : rule.priority === "above_normal"
+                                      ? t("tools.rules.prio.aboveNormal")
+                                      : rule.priority === "high"
+                                        ? t("tools.rules.prio.high")
+                                        : rule.priority}
                             </span>
                           )}
                           {rule.ecoMode != null && (

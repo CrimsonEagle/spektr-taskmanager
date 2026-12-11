@@ -4,9 +4,12 @@ use std::collections::HashMap;
 #[cfg(windows)]
 mod nvml {
     use std::ffi::c_void;
-    use windows::core::{s, w};
+    use windows::core::{s, w, PCWSTR};
     use windows::Win32::Foundation::{FreeLibrary, HMODULE};
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+        LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
 
     const NVML_SUCCESS: u32 = 0;
     const NVML_TEMPERATURE_GPU: u32 = 0;
@@ -29,6 +32,7 @@ mod nvml {
     }
 
     #[repr(C)]
+    #[derive(Default)]
     struct NvmlPciInfo {
         bus_id_legacy: [u8; 16],
         domain: u32,
@@ -39,22 +43,9 @@ mod nvml {
         bus_id: [u8; 32],
     }
 
-    impl Default for NvmlPciInfo {
-        fn default() -> Self {
-            Self {
-                bus_id_legacy: [0; 16],
-                domain: 0,
-                bus: 0,
-                device: 0,
-                pci_device_id: 0,
-                pci_sub_system_id: 0,
-                bus_id: [0; 32],
-            }
-        }
-    }
-
     type NvmlInitV2Fn = unsafe extern "C" fn() -> u32;
     type NvmlShutdownFn = unsafe extern "C" fn() -> u32;
+    type NvmlDeviceGetCountV2Fn = unsafe extern "C" fn(device_count: *mut u32) -> u32;
     type NvmlDeviceGetHandleByIndexV2Fn =
         unsafe extern "C" fn(index: u32, device: *mut *mut c_void) -> u32;
     type NvmlDeviceGetNameFn =
@@ -75,8 +66,7 @@ mod nvml {
         unsafe extern "C" fn(device: *mut c_void, speed: *mut u32) -> u32;
     type NvmlDeviceGetPciInfoV3Fn =
         unsafe extern "C" fn(device: *mut c_void, pci: *mut NvmlPciInfo) -> u32;
-    type NvmlSystemGetDriverVersionFn =
-        unsafe extern "C" fn(version: *mut u8, length: u32) -> u32;
+    type NvmlSystemGetDriverVersionFn = unsafe extern "C" fn(version: *mut u8, length: u32) -> u32;
 
     pub struct NvmlSample {
         pub name: Option<String>,
@@ -122,13 +112,31 @@ mod nvml {
     }
 
     impl NvmlClient {
-        pub fn try_load() -> Option<Self> {
+        pub fn try_load(preferred_name: Option<&str>) -> Option<Self> {
             unsafe {
-                let lib = LoadLibraryW(w!("nvml.dll"))
+                // Strictly load nvml.dll from System32 to prevent phantom DLL hijacking
+                // from the executable directory / Downloads / CWD / PATH.
+                let lib = LoadLibraryExW(w!("nvml.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
                     .or_else(|_| {
-                        LoadLibraryW(w!(
-                            "C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll"
-                        ))
+                        let pf = std::env::var("ProgramFiles")
+                            .unwrap_or_else(|_| "C:\\Program Files".to_string());
+                        let path = std::path::PathBuf::from(pf)
+                            .join("NVIDIA Corporation")
+                            .join("NVSMI")
+                            .join("nvml.dll");
+                        if !path.is_file() {
+                            return Err(windows::core::Error::empty());
+                        }
+                        let wide: Vec<u16> = path
+                            .to_string_lossy()
+                            .encode_utf16()
+                            .chain(std::iter::once(0))
+                            .collect();
+                        LoadLibraryExW(
+                            PCWSTR(wide.as_ptr()),
+                            None,
+                            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+                        )
                     })
                     .ok()?;
 
@@ -154,8 +162,64 @@ mod nvml {
                     return None;
                 }
 
+                let get_count_fn = GetProcAddress(lib, s!("nvmlDeviceGetCount_v2"))
+                    .map(|p| std::mem::transmute::<_, NvmlDeviceGetCountV2Fn>(p));
+                let get_name_fn = GetProcAddress(lib, s!("nvmlDeviceGetName"))
+                    .map(|p| std::mem::transmute::<_, NvmlDeviceGetNameFn>(p));
+
+                let mut device_count: u32 = 1;
+                if let Some(count_fn) = get_count_fn {
+                    let mut c = 0u32;
+                    if count_fn(&mut c) == NVML_SUCCESS && c > 0 {
+                        device_count = c.min(16);
+                    }
+                }
+
+                let pref_lower = preferred_name
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty());
+
+                // Pick the NVML device matching the DXGI primary adapter name (or highest VRAM).
                 let mut device: *mut c_void = std::ptr::null_mut();
-                if handle_fn(0, &mut device) != NVML_SUCCESS || device.is_null() {
+                let mut best_score: (u8, u64) = (0, 0);
+                for idx in 0..device_count {
+                    let mut cand: *mut c_void = std::ptr::null_mut();
+                    if handle_fn(idx, &mut cand) != NVML_SUCCESS || cand.is_null() {
+                        continue;
+                    }
+                    let name_match = if let (Some(ref pref), Some(nf)) = (&pref_lower, get_name_fn)
+                    {
+                        let mut buf = [0u8; 96];
+                        if nf(cand, buf.as_mut_ptr(), buf.len() as u32) == NVML_SUCCESS {
+                            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                            let n = String::from_utf8_lossy(&buf[..end]).trim().to_lowercase();
+                            if n == *pref {
+                                3u8
+                            } else if !n.is_empty() && (n.contains(pref) || pref.contains(&n)) {
+                                2u8
+                            } else {
+                                1u8
+                            }
+                        } else {
+                            1u8
+                        }
+                    } else {
+                        1u8
+                    };
+                    let mut mem = NvmlMemory::default();
+                    let vram = if get_memory_fn(cand, &mut mem) == NVML_SUCCESS {
+                        mem.total
+                    } else {
+                        0
+                    };
+                    let score = (name_match, vram);
+                    if device.is_null() || score > best_score {
+                        device = cand;
+                        best_score = score;
+                    }
+                }
+
+                if device.is_null() {
                     let _ = shutdown_fn();
                     let _ = FreeLibrary(lib);
                     return None;
@@ -165,12 +229,11 @@ mod nvml {
                     .map(|p| std::mem::transmute::<_, NvmlDeviceGetTemperatureFn>(p));
                 let get_power_fn = GetProcAddress(lib, s!("nvmlDeviceGetPowerUsage"))
                     .map(|p| std::mem::transmute::<_, NvmlDeviceGetPowerUsageFn>(p));
-                let get_power_limit_fn = GetProcAddress(lib, s!("nvmlDeviceGetPowerManagementLimit"))
-                    .map(|p| std::mem::transmute::<_, NvmlDeviceGetPowerLimitFn>(p));
+                let get_power_limit_fn =
+                    GetProcAddress(lib, s!("nvmlDeviceGetPowerManagementLimit"))
+                        .map(|p| std::mem::transmute::<_, NvmlDeviceGetPowerLimitFn>(p));
                 let get_util_fn = GetProcAddress(lib, s!("nvmlDeviceGetUtilizationRates"))
                     .map(|p| std::mem::transmute::<_, NvmlDeviceGetUtilizationRatesFn>(p));
-                let get_name_fn = GetProcAddress(lib, s!("nvmlDeviceGetName"))
-                    .map(|p| std::mem::transmute::<_, NvmlDeviceGetNameFn>(p));
                 let get_clock_fn = GetProcAddress(lib, s!("nvmlDeviceGetClockInfo"))
                     .map(|p| std::mem::transmute::<_, NvmlDeviceGetClockInfoFn>(p));
                 let get_fan_fn = GetProcAddress(lib, s!("nvmlDeviceGetFanSpeed"))
@@ -362,7 +425,7 @@ pub struct GpuCollector {
     #[cfg(windows)]
     pdh: Option<GpuPdhHandles>,
     #[cfg(windows)]
-    pdh_buffer: Vec<u8>,
+    pdh_buffer: Vec<u64>,
 }
 
 impl Drop for GpuCollector {
@@ -383,7 +446,11 @@ impl GpuCollector {
         let (reg_driver_version, reg_driver_date) = query_gpu_driver_registry(&dxgi_name);
 
         #[cfg(windows)]
-        let nvml_client = nvml::NvmlClient::try_load();
+        let nvml_client = if dxgi_vendor == "NVIDIA" || dxgi_name.is_empty() {
+            nvml::NvmlClient::try_load(Some(&dxgi_name))
+        } else {
+            None
+        };
         #[cfg(windows)]
         let has_nvml = nvml_client.is_some();
         #[cfg(not(windows))]
@@ -453,11 +520,9 @@ impl GpuCollector {
         // Collect fast persistent PDH per-process GPU engine usage, engine breakdown & adapter memory
         #[cfg(windows)]
         if let Some(ref pdh) = self.pdh {
-            if let Some(sample) = collect_pdh_gpu_sample(
-                pdh,
-                self.primary_luid_tag.as_deref(),
-                &mut self.pdh_buffer,
-            ) {
+            if let Some(sample) =
+                collect_pdh_gpu_sample(pdh, self.primary_luid_tag.as_deref(), &mut self.pdh_buffer)
+            {
                 self.cached_per_pid = sample.per_pid;
                 self.cached.engine_3d_percent = sample.engine_3d;
                 self.cached.engine_copy_percent = sample.engine_copy;
@@ -477,7 +542,7 @@ impl GpuCollector {
         }
 
         // Poll NVML directly in-process every 2 ticks for VRAM, Temp, Power, Clocks, Fan & Utilization
-        if self.tick_counter == 1 || self.tick_counter % 2 == 0 {
+        if self.tick_counter == 1 || self.tick_counter.is_multiple_of(2) {
             #[cfg(windows)]
             if let Some(ref client) = self.nvml {
                 if let Some(sample) = client.poll() {
@@ -608,7 +673,15 @@ fn query_gpu_driver_registry(adapter_name: &str) -> (Option<String>, Option<Stri
         let mut class_key = HKEY::default();
         let class_path =
             w!("SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}");
-        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, class_path, Some(0), KEY_READ, &mut class_key).is_err() {
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            class_path,
+            Some(0),
+            KEY_READ,
+            &mut class_key,
+        )
+        .is_err()
+        {
             return (None, None);
         }
 
@@ -762,52 +835,69 @@ fn open_persistent_gpu_pdh() -> Option<GpuPdhHandles> {
 #[cfg(windows)]
 fn read_pdh_array(
     counter: windows::Win32::System::Performance::PDH_HCOUNTER,
-    buffer: &mut Vec<u8>,
+    buffer: &mut Vec<u64>,
+    min_value: f64,
 ) -> Vec<(String, f64)> {
     use windows::Win32::System::Performance::{
         PdhGetFormattedCounterArrayW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
     };
 
+    const PDH_MORE_DATA: u32 = 0x8000_07D2;
+    const MAX_RETRIES: usize = 3;
+
     unsafe {
         let mut buf_size: u32 = 0;
         let mut item_count: u32 = 0;
-        let _ = PdhGetFormattedCounterArrayW(
+        let first = PdhGetFormattedCounterArrayW(
             counter,
             PDH_FMT_DOUBLE,
             &mut buf_size,
             &mut item_count,
             None,
         );
-        if buf_size == 0 || item_count == 0 {
-            return Vec::new();
-        }
-        let needed = buf_size as usize;
-        if buffer.len() < needed {
-            buffer.resize(needed, 0);
-        }
-        let items_ptr = buffer.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-        if PdhGetFormattedCounterArrayW(
-            counter,
-            PDH_FMT_DOUBLE,
-            &mut buf_size,
-            &mut item_count,
-            Some(items_ptr),
-        ) != 0
-        {
+        if (first != 0 && first != PDH_MORE_DATA) || buf_size == 0 || item_count == 0 {
             return Vec::new();
         }
 
-        let items = std::slice::from_raw_parts(items_ptr, item_count as usize);
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            let val = item.FmtValue.Anonymous.doubleValue;
-            if !val.is_finite() {
+        for _ in 0..MAX_RETRIES {
+            let words = (buf_size as usize).div_ceil(std::mem::size_of::<u64>());
+            if buffer.len() < words {
+                buffer.resize(words, 0);
+            }
+            let cap_bytes = buffer.len() * std::mem::size_of::<u64>();
+            let mut req_size = cap_bytes as u32;
+            let mut count: u32 = 0;
+            let items_ptr = buffer.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+            let status = PdhGetFormattedCounterArrayW(
+                counter,
+                PDH_FMT_DOUBLE,
+                &mut req_size,
+                &mut count,
+                Some(items_ptr),
+            );
+            if status == PDH_MORE_DATA && req_size > 0 {
+                buf_size = req_size.saturating_add(1024);
                 continue;
             }
-            let name = item.szName.to_string().unwrap_or_default();
-            out.push((name, val));
+            if status != 0 {
+                return Vec::new();
+            }
+
+            let max_items = cap_bytes / std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+            let safe_count = (count as usize).min(max_items);
+            let items = std::slice::from_raw_parts(items_ptr, safe_count);
+            let mut out = Vec::new();
+            for item in items {
+                let val = item.FmtValue.Anonymous.doubleValue;
+                if !val.is_finite() || val < min_value {
+                    continue;
+                }
+                let name = item.szName.to_string().unwrap_or_default();
+                out.push((name, val));
+            }
+            return out;
         }
-        out
+        Vec::new()
     }
 }
 
@@ -815,7 +905,7 @@ fn read_pdh_array(
 fn collect_pdh_gpu_sample(
     pdh: &GpuPdhHandles,
     primary_luid: Option<&str>,
-    buffer: &mut Vec<u8>,
+    buffer: &mut Vec<u64>,
 ) -> Option<GpuPdhSample> {
     use windows::Win32::System::Performance::PdhCollectQueryData;
 
@@ -825,46 +915,64 @@ fn collect_pdh_gpu_sample(
         }
     }
 
-    let engine_items = read_pdh_array(pdh.engine_counter, buffer);
-    let mut per_pid: HashMap<u32, f32> = HashMap::new();
+    let engine_items = read_pdh_array(pdh.engine_counter, buffer, 0.01);
+    let mut pid_engines_primary: HashMap<(u32, String), f32> = HashMap::new();
+    let mut pid_engines_all: HashMap<(u32, String), f32> = HashMap::new();
     let mut engine_totals_primary: HashMap<String, f32> = HashMap::new();
     let mut engine_totals_all: HashMap<String, f32> = HashMap::new();
     let mut matched_primary_luid = false;
 
     for (name, val) in engine_items {
-        if val <= 0.01 {
-            continue;
-        }
         let v = (val as f32).clamp(0.0, 100.0);
         let lower = name.to_lowercase();
+        let is_primary = primary_luid.is_some_and(|luid| lower.contains(luid));
+        if is_primary {
+            matched_primary_luid = true;
+        }
+
+        let eng_key = lower.find("engtype_").map(|idx| &lower[idx..]);
 
         // Parse "pid_12345_luid_..."
         if let Some(rest) = lower.strip_prefix("pid_") {
             if let Some(pid_str) = rest.split('_').next() {
                 if let Ok(pid) = pid_str.parse::<u32>() {
-                    let entry = per_pid.entry(pid).or_insert(0.0);
-                    *entry = (*entry + v).min(100.0);
+                    let eng_label = eng_key.unwrap_or("default").to_string();
+                    let e_all = pid_engines_all
+                        .entry((pid, eng_label.clone()))
+                        .or_insert(0.0);
+                    *e_all = (*e_all + v).min(100.0);
+
+                    if is_primary {
+                        let e_pri = pid_engines_primary.entry((pid, eng_label)).or_insert(0.0);
+                        *e_pri = (*e_pri + v).min(100.0);
+                    }
                 }
             }
         }
 
-        if let Some(idx) = lower.find("engtype_") {
-            let eng_key = &lower[idx..];
-            let e_all = engine_totals_all.entry(eng_key.to_string()).or_insert(0.0);
+        if let Some(eng) = eng_key {
+            let e_all = engine_totals_all.entry(eng.to_string()).or_insert(0.0);
             *e_all = (*e_all + v).min(100.0);
 
-            if let Some(luid) = primary_luid {
-                if lower.contains(luid) {
-                    matched_primary_luid = true;
-                    let e_pri = engine_totals_primary
-                        .entry(eng_key.to_string())
-                        .or_insert(0.0);
-                    *e_pri = (*e_pri + v).min(100.0);
-                }
+            if is_primary {
+                let e_pri = engine_totals_primary.entry(eng.to_string()).or_insert(0.0);
+                *e_pri = (*e_pri + v).min(100.0);
             }
         }
     }
 
+    // Per-PID GPU utilization takes the MAX across engine types (matching Task Manager),
+    // filtered to the primary GPU LUID on multi-GPU systems when available.
+    let pid_source = if matched_primary_luid {
+        &pid_engines_primary
+    } else {
+        &pid_engines_all
+    };
+    let mut per_pid: HashMap<u32, f32> = HashMap::new();
+    for ((pid, _), val) in pid_source {
+        let entry = per_pid.entry(*pid).or_insert(0.0);
+        *entry = entry.max(*val);
+    }
     for v in per_pid.values_mut() {
         *v = (*v * 10.0).round() / 10.0;
     }
@@ -894,12 +1002,11 @@ fn collect_pdh_gpu_sample(
         }
     }
 
-    let pick_adapter_mem =
-        |counter: Option<windows::Win32::System::Performance::PDH_HCOUNTER>,
-         buf: &mut Vec<u8>|
-         -> Option<u64> {
+    let pick_adapter_mem = |counter: Option<windows::Win32::System::Performance::PDH_HCOUNTER>,
+                            buf: &mut Vec<u64>|
+     -> Option<u64> {
         let c = counter?;
-        let items = read_pdh_array(c, buf);
+        let items = read_pdh_array(c, buf, 0.0);
         let mut primary_val: Option<u64> = None;
         let mut fallback_max: Option<u64> = None;
         for (name, val) in items {

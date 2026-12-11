@@ -28,8 +28,15 @@ export const RunTaskModal: React.FC<RunTaskModalProps> = React.memo(
 
     useEffect(() => {
       const tmr = window.setTimeout(() => inputRef.current?.focus(), 20);
-      return () => window.clearTimeout(tmr);
-    }, []);
+      const onWinKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") onClose();
+      };
+      window.addEventListener("keydown", onWinKey);
+      return () => {
+        window.clearTimeout(tmr);
+        window.removeEventListener("keydown", onWinKey);
+      };
+    }, [onClose]);
 
     const handleSubmit = async (cmdToRun = command) => {
       const trimmed = cmdToRun.trim();
@@ -55,7 +62,7 @@ export const RunTaskModal: React.FC<RunTaskModalProps> = React.memo(
     const handleKeyDown = (e: React.KeyboardEvent) => {
       if (e.key === "Escape") {
         onClose();
-      } else if (e.key === "Enter") {
+      } else if (e.key === "Enter" && e.target === inputRef.current) {
         e.preventDefault();
         handleSubmit();
       }
@@ -77,6 +84,9 @@ export const RunTaskModal: React.FC<RunTaskModalProps> = React.memo(
         }}
       >
         <motion.div
+          role="dialog"
+          aria-modal="true"
+          aria-label={t("runTask.title")}
           initial={{ opacity: 0, y: -12, scale: 0.97 }}
           animate={{ opacity: 1, y: 0, scale: 1 }}
           exit={{ opacity: 0, y: -8, scale: 0.97 }}

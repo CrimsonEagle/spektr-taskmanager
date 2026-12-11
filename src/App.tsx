@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion, MotionConfig } from "framer-motion";
 import { CommandPalette } from "./components/CommandPalette";
 import { computeMiniHudHeight, MiniHud } from "./components/MiniHud";
@@ -13,6 +13,7 @@ import { useSettings } from "./hooks/useSettings";
 import { useTelemetry } from "./hooks/useTelemetry";
 import { useTheme } from "./hooks/useTheme";
 import { useI18n } from "./i18n";
+import { formatDuration } from "./lib/format";
 import { api } from "./lib/tauri";
 import {
   ActionResult,
@@ -102,6 +103,7 @@ export function App() {
   const {
     preference: languagePreference,
     setPreference: setLanguagePreference,
+    language,
     t,
   } = useI18n();
   const {
@@ -142,10 +144,12 @@ export function App() {
   >(null);
 
   const toastTimersRef = useRef<Set<number>>(new Set());
-  const hudConfigRef = useRef(settings.hudMetrics);
-  hudConfigRef.current = settings.hudMetrics;
-  const hasBatteryRef = useRef(false);
-  hasBatteryRef.current = snapshot?.battery.hasBattery ?? false;
+  const miniHudMountedRef = useRef(false);
+  const hasBattery = snapshot?.battery.hasBattery ?? false;
+  const miniHudHeight = useMemo(
+    () => computeMiniHudHeight(settings.hudMetrics, hasBattery),
+    [settings.hudMetrics, hasBattery]
+  );
 
   useEffect(() => {
     return () => {
@@ -274,25 +278,22 @@ export function App() {
     [pushToast]
   );
 
-  const toggleMiniHud = useCallback(async (enable?: boolean) => {
-    setMiniHud((prev) => {
-      const next = enable ?? !prev;
-      if (next) {
-        const h = computeMiniHudHeight(
-          hudConfigRef.current,
-          hasBatteryRef.current
-        );
-        api.setMiniHud(true, h).catch(() => {
-          api.window.enterMiniHud().catch(() => {});
-        });
-      } else {
-        api.setMiniHud(false).catch(() => {
-          api.window.exitMiniHud().catch(() => {});
-        });
-      }
-      return next;
-    });
+  // Keep state updater pure (React 19 StrictMode safe); sync native window size in one effect.
+  const toggleMiniHud = useCallback((enable?: boolean) => {
+    setMiniHud((prev) => enable ?? !prev);
   }, []);
+
+  useEffect(() => {
+    if (!miniHudMountedRef.current) {
+      miniHudMountedRef.current = true;
+      if (!miniHud) return;
+    }
+    if (miniHud) {
+      api.setMiniHud(true, miniHudHeight).catch(() => {});
+    } else {
+      api.setMiniHud(false).catch(() => {});
+    }
+  }, [miniHud, miniHudHeight]);
 
   const handleOpenPalette = useCallback(() => setPaletteOpen(true), []);
   const handleClosePalette = useCallback(() => setPaletteOpen(false), []);
@@ -375,8 +376,35 @@ export function App() {
     setRuleDraftProcessName(null);
   }, []);
 
+  const allProcesses = snapshot?.processes ?? EMPTY_PROCESSES;
+
+  const { selectedProcess, selectedIsExited } = useMemo(() => {
+    if (selectedPid == null) {
+      return { selectedProcess: null, selectedIsExited: false };
+    }
+    const live = snapshot?.processes.find((p) => p.pid === selectedPid) ?? null;
+    if (live) {
+      return { selectedProcess: live, selectedIsExited: false };
+    }
+    const archived = getExitedProcess(selectedPid);
+    if (archived) {
+      return { selectedProcess: archived, selectedIsExited: true };
+    }
+    if (selectedFallback && selectedFallback.pid === selectedPid) {
+      return {
+        selectedProcess: blameToArchivedProcess(
+          selectedFallback,
+          t("app.exitedStatus")
+        ),
+        selectedIsExited: true,
+      };
+    }
+    return { selectedProcess: null, selectedIsExited: false };
+  }, [selectedPid, snapshot, getExitedProcess, selectedFallback, t]);
+
   // Global keyboard shortcuts: Ctrl+K, Ctrl+F, Ctrl+R, Space (pause), Delete (kill selected)
   useEffect(() => {
+    if (miniHud) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const keyLower = e.key.toLowerCase();
 
@@ -416,20 +444,46 @@ export function App() {
       }
 
       if (e.key === "Delete" && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        if (selectedPid == null || isEditableOrControl(e.target, false)) return;
+        if (
+          selectedPid == null ||
+          selectedIsExited ||
+          !selectedProcess ||
+          isEditableOrControl(e.target, false)
+        ) {
+          return;
+        }
         e.preventDefault();
-        api.killProcess(selectedPid).then((res) => {
-          handleActionFeedback(res);
-          if (res.ok) {
-            setSelectedPid(null);
-            setSelectedFallback(null);
-          }
-        });
+        const confirmed = window.confirm(
+          `${selectedProcess.name} (PID ${selectedPid})?`
+        );
+        if (!confirmed) return;
+        api
+          .killProcess(selectedPid)
+          .then((res) => {
+            handleActionFeedback(res);
+            if (res.ok) {
+              setSelectedPid(null);
+              setSelectedFallback(null);
+            }
+          })
+          .catch((err) => {
+            pushToast(String(err), "error");
+          });
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [paletteOpen, runTaskOpen, settingsOpen, selectedPid, handleActionFeedback]);
+  }, [
+    miniHud,
+    paletteOpen,
+    runTaskOpen,
+    settingsOpen,
+    selectedPid,
+    selectedIsExited,
+    selectedProcess,
+    handleActionFeedback,
+    pushToast,
+  ]);
 
   // Tray icon "Mini-HUD umschalten" event (and startup handoff when reopened from Zero-WebView tray)
   useEffect(() => {
@@ -481,42 +535,24 @@ export function App() {
 
   const handleApplyProfile = useCallback(
     async (profile: "normal" | "eco" | "gaming") => {
-      const res = await api.applyQuickProfile(profile);
-      handleActionFeedback(res);
+      try {
+        const res = await api.applyQuickProfile(profile);
+        handleActionFeedback(res);
+      } catch (err) {
+        pushToast(String(err), "error");
+      }
     },
-    [handleActionFeedback]
+    [handleActionFeedback, pushToast]
   );
 
   const handleRestartExplorer = useCallback(async () => {
-    const res = await api.restartExplorer();
-    handleActionFeedback(res);
-  }, [handleActionFeedback]);
-
-  const allProcesses = snapshot?.processes ?? EMPTY_PROCESSES;
-
-  const { selectedProcess, selectedIsExited } = useMemo(() => {
-    if (selectedPid == null) {
-      return { selectedProcess: null, selectedIsExited: false };
+    try {
+      const res = await api.restartExplorer();
+      handleActionFeedback(res);
+    } catch (err) {
+      pushToast(String(err), "error");
     }
-    const live = snapshot?.processes.find((p) => p.pid === selectedPid) ?? null;
-    if (live) {
-      return { selectedProcess: live, selectedIsExited: false };
-    }
-    const archived = getExitedProcess(selectedPid);
-    if (archived) {
-      return { selectedProcess: archived, selectedIsExited: true };
-    }
-    if (selectedFallback && selectedFallback.pid === selectedPid) {
-      return {
-        selectedProcess: blameToArchivedProcess(
-          selectedFallback,
-          t("app.exitedStatus")
-        ),
-        selectedIsExited: true,
-      };
-    }
-    return { selectedProcess: null, selectedIsExited: false };
-  }, [selectedPid, snapshot, getExitedProcess, selectedFallback, t]);
+  }, [handleActionFeedback, pushToast]);
 
   if (miniHud) {
     return (
@@ -528,6 +564,10 @@ export function App() {
       />
     );
   }
+
+  const sidebarUptimeText = snapshot
+    ? formatDuration(snapshot.system.uptimeSeconds, language)
+    : null;
 
   return (
     <MotionConfig reducedMotion="user">
@@ -553,7 +593,13 @@ export function App() {
         <Sidebar
           activeTab={activeTab}
           onSelectTab={setActiveTab}
-          snapshot={snapshot}
+          processCount={snapshot?.system.processCount}
+          listeningPortsCount={snapshot?.system.listeningPortsCount}
+          activeProfile={snapshot?.system.activeProfile ?? "normal"}
+          profileManagedCount={snapshot?.system.profileManagedCount ?? 0}
+          profileBoostedCount={snapshot?.system.profileBoostedCount ?? 0}
+          hostname={snapshot?.system.hostname ?? null}
+          uptimeText={sidebarUptimeText}
           onApplyProfile={handleApplyProfile}
         />
 
@@ -649,7 +695,7 @@ export function App() {
         <ProcessInspector
           process={selectedProcess}
           isExited={selectedIsExited}
-          allProcesses={allProcesses}
+          allProcesses={selectedProcess ? allProcesses : EMPTY_PROCESSES}
           onClose={handleCloseInspector}
           onSelectPid={handleSelectPid}
           onCreateRule={handleCreateRuleForProcess}

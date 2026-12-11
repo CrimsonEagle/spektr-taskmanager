@@ -558,4 +558,7 @@ export const en = {
   "tools.rules.ecoOff": "Off",
   "tools.rules.edit": "Edit",
   "tools.rules.delete": "Delete rule",
+  "tools.services.empty": "No matching services found.",
+  "common.truncatedNotice": "Showing {shown} of {total} entries — use search to narrow results.",
+  "perf.avgPrefix": "Avg",
 } as const satisfies Record<TranslationKey, string>;

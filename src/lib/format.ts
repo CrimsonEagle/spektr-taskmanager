@@ -4,7 +4,10 @@ import { ProcessCategory, ResolvedLanguage } from "../types/telemetry";
 export function formatBytes(bytes: number, decimals = 1): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB", "TB"];
-  const idx = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  const idx = Math.max(
+    0,
+    Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1)
+  );
   const val = bytes / Math.pow(1024, idx);
   return `${val.toFixed(idx === 0 ? 0 : decimals)} ${units[idx]}`;
 }
@@ -20,9 +23,25 @@ export function formatSpeed(bytesPerSec: number): string {
   return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
 }
 
-export function formatPercent(val: number | null | undefined, digits = 0): string {
-  if (val == null || !Number.isFinite(val)) return "–";
-  return `${val.toFixed(digits)}%`;
+/**
+ * Escapes a CSV cell and neutralizes spreadsheet formula injection
+ * (`=`, `+`, `-`, `@`, `\t`, `\r`) by prefixing a single quote.
+ */
+export function escapeCsvCell(value: string | number | null | undefined): string {
+  const raw = value == null ? "" : String(value);
+  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
+
+/**
+ * Escapes pipe characters and newlines so untrusted text cannot break Markdown tables.
+ */
+export function escapeMdCell(value: string | null | undefined): string {
+  if (!value) return "";
+  return value
+    .replace(/\\/g, "\\\\")
+    .replace(/\|/g, "\\|")
+    .replace(/\r?\n/g, " ");
 }
 
 export function formatDuration(
@@ -53,13 +72,6 @@ export function formatTimeShort(
       second: "2-digit",
     }
   );
-}
-
-export function getLoadColor(percent: number): string {
-  if (percent >= 85) return "#ef4444";
-  if (percent >= 65) return "#f97316";
-  if (percent >= 40) return "#eab308";
-  return "var(--accent-cpu)";
 }
 
 export interface CategoryMeta {

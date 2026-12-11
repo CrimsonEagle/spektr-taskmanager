@@ -11,7 +11,7 @@ use crate::network;
 use crate::process_ops;
 use crate::win_cpu::WinCpuSampler;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::{
     Components, Disks, Networks, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind,
 };
@@ -61,6 +61,7 @@ pub struct TelemetryEngine {
     gpu_active_streak: HashMap<u32, u8>,
     last_listening_ports: usize,
     tick_count: u64,
+    last_net_refresh: Instant,
 }
 
 impl TelemetryEngine {
@@ -122,7 +123,15 @@ impl TelemetryEngine {
             gpu_active_streak: HashMap::new(),
             last_listening_ports: 0,
             tick_count: 0,
+            last_net_refresh: Instant::now(),
         }
+    }
+
+    pub fn pid_start_times(&self) -> HashMap<u32, u64> {
+        self.proc_meta_cache
+            .iter()
+            .map(|(&pid, meta)| (pid, meta.start_time))
+            .collect()
     }
 
     pub fn set_suspended_flag(&mut self, pid: u32, suspended: bool) {
@@ -141,7 +150,11 @@ impl TelemetryEngine {
         }
     }
 
-    pub fn apply_profile(&mut self, profile: &str, current_procs: &[ProcessEntry]) -> (usize, usize) {
+    pub fn apply_profile(
+        &mut self,
+        profile: &str,
+        current_procs: &[ProcessEntry],
+    ) -> (usize, usize) {
         // First reset any previously profile-managed PIDs back to normal
         let prev_pids: Vec<(u32, &'static str)> = self.profile_managed_pids.drain().collect();
         let mut reset_count = 0usize;
@@ -190,34 +203,33 @@ impl TelemetryEngine {
                 "eco" => {
                     if existing.is_none()
                         && (p.category == "background" || p.category == "browser")
+                        && process_ops::set_efficiency_mode(p.pid, true).ok
                     {
-                        if process_ops::set_efficiency_mode(p.pid, true).ok {
-                            self.efficiency_pids.insert(p.pid);
-                            self.profile_managed_pids.insert(p.pid, "eco");
-                            throttled += 1;
-                        }
+                        self.efficiency_pids.insert(p.pid);
+                        self.profile_managed_pids.insert(p.pid, "eco");
+                        throttled += 1;
                     }
                 }
                 "gaming" => {
                     // Auto-detect games via category OR sustained GPU load (>15% for >=2 ticks) on non-browser/non-dev apps
                     let gpu_streak = self.gpu_active_streak.get(&p.pid).copied().unwrap_or(0);
-                    let is_active_3d_app = gpu_streak >= 2
-                        && p.category != "browser"
-                        && p.category != "dev";
+                    let is_active_3d_app =
+                        gpu_streak >= 2 && p.category != "browser" && p.category != "dev";
                     let should_boost = p.category == "game" || is_active_3d_app;
 
                     if should_boost {
-                        if existing != Some("high") {
-                            if process_ops::set_process_priority(p.pid, "high").ok {
-                                self.profile_managed_pids.insert(p.pid, "high");
-                                boosted += 1;
-                            }
+                        if existing != Some("high")
+                            && process_ops::set_process_priority(p.pid, "high").ok
+                        {
+                            self.profile_managed_pids.insert(p.pid, "high");
+                            boosted += 1;
                         }
-                    } else if existing.is_none() && p.category == "background" {
-                        if process_ops::set_process_priority(p.pid, "below_normal").ok {
-                            self.profile_managed_pids.insert(p.pid, "below_normal");
-                            throttled += 1;
-                        }
+                    } else if existing.is_none()
+                        && p.category == "background"
+                        && process_ops::set_process_priority(p.pid, "below_normal").ok
+                    {
+                        self.profile_managed_pids.insert(p.pid, "below_normal");
+                        throttled += 1;
                     }
                 }
                 _ => {}
@@ -287,6 +299,12 @@ impl TelemetryEngine {
         );
         let win_snap = self.win_cpu.sample();
         self.networks.refresh(true);
+        let now_net = Instant::now();
+        let net_elapsed_secs = now_net
+            .duration_since(self.last_net_refresh)
+            .as_secs_f64()
+            .max(0.05);
+        self.last_net_refresh = now_net;
 
         if self.tick_count % 20 == 1 {
             self.disks.refresh(true);
@@ -404,10 +422,18 @@ impl TelemetryEngine {
             active_pids.insert(pid_u32);
 
             let start_time = proc_.start_time();
-            let needs_meta = match self.proc_meta_cache.get(&pid_u32) {
-                Some(meta) => meta.start_time != start_time,
-                None => true,
-            };
+            let pid_reused = self
+                .proc_meta_cache
+                .get(&pid_u32)
+                .is_some_and(|meta| meta.start_time != start_time);
+            if pid_reused {
+                // Invalidate stale per-PID state when Windows recycles a PID.
+                self.suspended_pids.remove(&pid_u32);
+                self.efficiency_pids.remove(&pid_u32);
+                self.profile_managed_pids.remove(&pid_u32);
+                self.gpu_active_streak.remove(&pid_u32);
+            }
+            let needs_meta = pid_reused || !self.proc_meta_cache.contains_key(&pid_u32);
             if needs_meta {
                 let name = proc_.name().to_string_lossy().to_string();
                 let exe_path = proc_
@@ -469,10 +495,8 @@ impl TelemetryEngine {
                 format!("{:?}", proc_.status())
             };
 
-            let (net_rx_sec, net_tx_sec) = net_rates_per_pid
-                .get(&pid_u32)
-                .copied()
-                .unwrap_or((0, 0));
+            let (net_rx_sec, net_tx_sec) =
+                net_rates_per_pid.get(&pid_u32).copied().unwrap_or((0, 0));
 
             processes.push(ProcessEntry {
                 pid: pid_u32,
@@ -498,7 +522,6 @@ impl TelemetryEngine {
                 cmd_line: meta.cmd_line.clone(),
                 handle_count,
                 thread_count,
-                cpu_history: Vec::new(),
             });
         }
 
@@ -591,8 +614,8 @@ impl TelemetryEngine {
         let mut interfaces = Vec::new();
 
         for (iface_name, data) in &self.networks {
-            let rx = data.received();
-            let tx = data.transmitted();
+            let rx = (data.received() as f64 / net_elapsed_secs).round() as u64;
+            let tx = (data.transmitted() as f64 / net_elapsed_secs).round() as u64;
             let tot_rx = data.total_received();
             let tot_tx = data.total_transmitted();
             total_rx_sec = total_rx_sec.saturating_add(rx);
@@ -689,17 +712,15 @@ impl TelemetryEngine {
             .collect();
 
         let mut by_ram: Vec<&ProcessEntry> = processes.iter().collect();
-        by_ram.sort_by(|a, b| b.memory_bytes.cmp(&a.memory_bytes));
+        by_ram.sort_by_key(|a| std::cmp::Reverse(a.memory_bytes));
         let top_ram: Vec<BlameProcess> = by_ram
             .into_iter()
             .take(TOP_RAM_BLAME_LIMIT)
             .map(to_blame)
             .collect();
 
-        let mut by_gpu: Vec<&ProcessEntry> = processes
-            .iter()
-            .filter(|p| p.gpu_percent > 0.0)
-            .collect();
+        let mut by_gpu: Vec<&ProcessEntry> =
+            processes.iter().filter(|p| p.gpu_percent > 0.0).collect();
         by_gpu.sort_by(|a, b| {
             b.gpu_percent
                 .partial_cmp(&a.gpu_percent)
@@ -735,8 +756,12 @@ impl TelemetryEngine {
                 })
                 .collect();
             by_net.sort_by(|a, b| {
-                let b_tot = b.net_rx_bytes_per_sec.saturating_add(b.net_tx_bytes_per_sec);
-                let a_tot = a.net_rx_bytes_per_sec.saturating_add(a.net_tx_bytes_per_sec);
+                let b_tot = b
+                    .net_rx_bytes_per_sec
+                    .saturating_add(b.net_tx_bytes_per_sec);
+                let a_tot = a
+                    .net_rx_bytes_per_sec
+                    .saturating_add(a.net_tx_bytes_per_sec);
                 b_tot.cmp(&a_tot)
             });
             by_net
@@ -869,7 +894,7 @@ impl TelemetryEngine {
 
 fn join_cmd(cmd: &[std::ffi::OsString]) -> String {
     cmd.iter()
-        .map(|s| s.to_string_lossy().to_string())
+        .map(|s| process_ops::quote_win_arg(&s.to_string_lossy()))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -1042,7 +1067,13 @@ fn extract_subtitle(name: &str, cmd_line: &str, exe_path: &str) -> String {
     // Extract script / project name for node, python, pwsh, java, dotnet
     if matches!(
         n.as_str(),
-        "node.exe" | "python.exe" | "python3.exe" | "pythonw.exe" | "pwsh.exe" | "powershell.exe" | "dotnet.exe"
+        "node.exe"
+            | "python.exe"
+            | "python3.exe"
+            | "pythonw.exe"
+            | "pwsh.exe"
+            | "powershell.exe"
+            | "dotnet.exe"
     ) {
         let tokens: Vec<&str> = trimmed_cmd.split_whitespace().collect();
         for tok in tokens.iter().skip(1) {
@@ -1123,12 +1154,14 @@ fn query_battery() -> BatteryMetrics {
             };
             let is_charging = (status.BatteryFlag & 8) != 0;
             let is_ac_plugged = status.ACLineStatus == 1;
-            let remaining_seconds =
-                if has_battery && status.BatteryLifeTime != u32::MAX && status.BatteryLifeTime > 0 {
-                    Some(status.BatteryLifeTime)
-                } else {
-                    None
-                };
+            let remaining_seconds = if has_battery
+                && status.BatteryLifeTime != u32::MAX
+                && status.BatteryLifeTime > 0
+            {
+                Some(status.BatteryLifeTime)
+            } else {
+                None
+            };
 
             return BatteryMetrics {
                 has_battery,

@@ -112,15 +112,19 @@ fn build_autostart_task_xml(
 fn decode_schtasks_output(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
         let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         return String::from_utf16_lossy(&u16s);
     }
     if bytes.len() >= 4 && bytes[1] == 0 && bytes[3] == 0 {
         let u16s: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         return String::from_utf16_lossy(&u16s);
     }
@@ -139,22 +143,119 @@ fn parse_autostart_task_xml(xml: &str) -> AutostartConfig {
 
     let elevated = lower.contains("<runlevel>highestavailable</runlevel>");
 
-    let settings_disabled = if let (Some(s), Some(e)) =
-        (lower.find("<settings>"), lower.find("</settings>"))
-    {
-        if s < e {
-            lower[s..e].contains("<enabled>false</enabled>")
+    let settings_disabled =
+        if let (Some(s), Some(e)) = (lower.find("<settings>"), lower.find("</settings>")) {
+            if s < e {
+                lower[s..e].contains("<enabled>false</enabled>")
+            } else {
+                false
+            }
         } else {
             false
-        }
-    } else {
-        false
-    };
+        };
 
     AutostartConfig {
         enabled: !settings_disabled,
         mode: mode.to_string(),
         elevated,
+    }
+}
+
+const AUTOSTART_PREF_SUBKEY: &str = "Software\\Spektr";
+const AUTOSTART_MODE_VALUE: &str = "AutostartMode";
+
+#[cfg(windows)]
+fn save_autostart_mode_pref(mode: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE,
+        REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
+
+    let wide_sub: Vec<u16> = AUTOSTART_PREF_SUBKEY
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let wide_val: Vec<u16> = AUTOSTART_MODE_VALUE
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let wide_data: Vec<u16> = mode.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            wide_data.as_ptr() as *const u8,
+            wide_data.len() * std::mem::size_of::<u16>(),
+        )
+    };
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(wide_sub.as_ptr()),
+            Some(0),
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        )
+        .is_ok()
+        {
+            let _ = RegSetValueExW(
+                hkey,
+                PCWSTR(wide_val.as_ptr()),
+                Some(0),
+                REG_SZ,
+                Some(bytes),
+            );
+            let _ = RegCloseKey(hkey);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn load_autostart_mode_pref() -> Option<String> {
+    use std::ffi::c_void;
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+
+    let wide_sub: Vec<u16> = AUTOSTART_PREF_SUBKEY
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let wide_val: Vec<u16> = AUTOSTART_MODE_VALUE
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut buf = [0u16; 64];
+    let mut byte_len = (buf.len() * 2) as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(wide_sub.as_ptr()),
+            PCWSTR(wide_val.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            Some(&mut byte_len),
+        )
+        .is_ok()
+    };
+    if !ok || byte_len < 2 {
+        return None;
+    }
+    let u16_len = (byte_len as usize / 2).min(buf.len());
+    let end = buf[..u16_len]
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(u16_len);
+    let raw = String::from_utf16_lossy(&buf[..end]);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(normalize_autostart_mode(trimmed).to_string())
     }
 }
 
@@ -174,81 +275,160 @@ fn current_user_sid_string() -> Result<String, String> {
 
         let mut needed: u32 = 0;
         let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
-        if needed == 0 {
+        if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
             let _ = CloseHandle(token);
             return Err("Benutzer-SID konnte nicht ermittelt werden.".into());
         }
 
-        let mut buf = vec![0u8; needed as usize];
+        let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut buf = vec![0u64; words];
+        let cap_bytes = (buf.len() * std::mem::size_of::<u64>()) as u32;
         let res = GetTokenInformation(
             token,
             TokenUser,
             Some(buf.as_mut_ptr() as *mut c_void),
-            needed,
+            cap_bytes,
             &mut needed,
         );
         let _ = CloseHandle(token);
         res.map_err(|e| format!("Benutzer-SID konnte nicht gelesen werden: {e}"))?;
+        if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+            return Err("Benutzer-SID-Puffer zu klein.".into());
+        }
 
         let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
         let mut sid_pwstr = PWSTR::null();
         ConvertSidToStringSidW(token_user.User.Sid, &mut sid_pwstr)
             .map_err(|e| format!("SID-Konvertierung fehlgeschlagen: {e}"))?;
 
-        let sid_str = sid_pwstr
+        let sid_res = sid_pwstr
             .to_string()
-            .map_err(|e| format!("SID-Dekodierung fehlgeschlagen: {e}"))?;
+            .map_err(|e| format!("SID-Dekodierung fehlgeschlagen: {e}"));
         let _ = LocalFree(Some(HLOCAL(sid_pwstr.0 as *mut c_void)));
-        Ok(sid_str)
+        sid_res
     }
 }
 
 #[cfg(windows)]
-fn quote_win_arg(arg: &str) -> String {
-    if arg.is_empty() || arg.contains(' ') || arg.contains('\t') || arg.contains('"') {
-        format!("\"{}\"", arg.replace('"', "\\\""))
-    } else {
-        arg.to_string()
-    }
-}
+struct ComGuard(bool);
 
 #[cfg(windows)]
-fn run_schtasks(args: &[&str], require_elevation: bool) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-
-    if !require_elevation || crate::process_ops::is_elevated() {
-        let output = Command::new("schtasks.exe")
-            .args(args)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("Aufgabenplanung (schtasks.exe) konnte nicht gestartet werden: {e}"))?;
-
-        if output.status.success() {
-            return Ok(());
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
         }
-        let stderr = decode_schtasks_output(&output.stderr);
-        let stdout = decode_schtasks_output(&output.stdout);
-        let detail = if !stderr.trim().is_empty() {
-            stderr.trim().to_string()
-        } else if !stdout.trim().is_empty() {
-            stdout.trim().to_string()
-        } else {
-            format!("Exit-Code {:?}", output.status.code())
-        };
-        return Err(format!("Aufgabenplanung fehlgeschlagen: {detail}"));
     }
+}
 
-    // Not currently elevated -> request one-time UAC elevation for schtasks.exe only
+#[cfg(windows)]
+fn register_autostart_task_com(clean_exe: &str, norm_mode: &str) -> Result<(), String> {
+    use windows::core::BSTR;
+    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    };
+    use windows::Win32::System::TaskScheduler::{
+        ITaskService, TaskScheduler, TASK_CREATE_OR_UPDATE, TASK_LOGON_INTERACTIVE_TOKEN,
+    };
+    use windows::Win32::System::Variant::VARIANT;
+
+    let user_sid = current_user_sid_string()?;
+    let working_dir = std::path::Path::new(clean_exe)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let xml = build_autostart_task_xml(&user_sid, clean_exe, &working_dir, norm_mode);
+
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+            return Err(format!("COM-Initialisierung fehlgeschlagen: {hr}"));
+        }
+        let _com = ComGuard(hr.is_ok());
+
+        let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("Task Scheduler COM-Dienst nicht verfügbar: {e}"))?;
+        let empty = VARIANT::default();
+        service
+            .Connect(&empty, &empty, &empty, &empty)
+            .map_err(|e| format!("Verbindung zur Aufgabenplanung fehlgeschlagen: {e}"))?;
+        let root_folder = service
+            .GetFolder(&BSTR::from("\\"))
+            .map_err(|e| format!("Stammordner der Aufgabenplanung nicht erreichbar: {e}"))?;
+        root_folder
+            .RegisterTask(
+                &BSTR::from(AUTOSTART_TASK_NAME),
+                &BSTR::from(xml.as_str()),
+                TASK_CREATE_OR_UPDATE.0,
+                &empty,
+                &empty,
+                TASK_LOGON_INTERACTIVE_TOKEN,
+                &empty,
+            )
+            .map_err(|e| format!("Aufgabenplanung-Registrierung fehlgeschlagen: {e}"))?;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn delete_autostart_task_com() -> Result<(), String> {
+    use windows::core::BSTR;
+    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    };
+    use windows::Win32::System::TaskScheduler::{ITaskService, TaskScheduler};
+    use windows::Win32::System::Variant::VARIANT;
+
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+            return Err(format!("COM-Initialisierung fehlgeschlagen: {hr}"));
+        }
+        let _com = ComGuard(hr.is_ok());
+
+        let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("Task Scheduler COM-Dienst nicht verfügbar: {e}"))?;
+        let empty = VARIANT::default();
+        service
+            .Connect(&empty, &empty, &empty, &empty)
+            .map_err(|e| format!("Verbindung zur Aufgabenplanung fehlgeschlagen: {e}"))?;
+        let root_folder = service
+            .GetFolder(&BSTR::from("\\"))
+            .map_err(|e| format!("Stammordner der Aufgabenplanung nicht erreichbar: {e}"))?;
+
+        if let Err(e) = root_folder.DeleteTask(&BSTR::from(AUTOSTART_TASK_NAME), 0) {
+            // ERROR_FILE_NOT_FOUND (0x80070002) means the task is already absent
+            if e.code().0 as u32 != 0x8007_0002 {
+                return Err(format!("Aufgabenplanung-Löschung fehlgeschlagen: {e}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Runs Spektr's own executable elevated via UAC for a one-shot in-memory Task Scheduler
+/// COM action (zero temporary XML files on disk, eliminating any TOCTOU/symlink window).
+#[cfg(windows)]
+fn run_elevated_self_autostart_helper(args: &[&str]) -> Result<(), String> {
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Programmpfad konnte nicht ermittelt werden: {e}"))?;
+    let exe_str = exe.to_string_lossy();
+    let clean_exe = exe_str.strip_prefix(r"\\?\").unwrap_or(&exe_str);
+    let wide_exe: Vec<u16> = clean_exe.encode_utf16().chain(std::iter::once(0)).collect();
+
     let params = args
         .iter()
-        .map(|a| quote_win_arg(a))
+        .map(|a| crate::process_ops::quote_win_arg(a))
         .collect::<Vec<_>>()
         .join(" ");
     let wide_params: Vec<u16> = params.encode_utf16().chain(std::iter::once(0)).collect();
@@ -258,7 +438,7 @@ fn run_schtasks(args: &[&str], require_elevation: bool) -> Result<(), String> {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOCLOSEPROCESS,
             lpVerb: w!("runas"),
-            lpFile: w!("schtasks.exe"),
+            lpFile: PCWSTR(wide_exe.as_ptr()),
             lpParameters: PCWSTR(wide_params.as_ptr()),
             nShow: SW_HIDE.0,
             ..Default::default()
@@ -268,7 +448,9 @@ fn run_schtasks(args: &[&str], require_elevation: bool) -> Result<(), String> {
             if e.code() == ERROR_CANCELLED.to_hresult() {
                 return Err("Administrator-Freigabe (UAC) wurde abgebrochen.".into());
             }
-            return Err(format!("Aufgabenplanung konnte nicht mit Adminrechten ausgeführt werden: {e}"));
+            return Err(format!(
+                "Aufgabenplanung konnte nicht mit Adminrechten ausgeführt werden: {e}"
+            ));
         }
 
         if sei.hProcess.is_invalid() {
@@ -291,6 +473,37 @@ fn run_schtasks(args: &[&str], require_elevation: bool) -> Result<(), String> {
             ))
         }
     }
+}
+
+/// Handles one-shot internal elevated CLI flags invoked by `run_elevated_self_autostart_helper`.
+/// Returns `Some(exit_code)` when a helper flag was handled (caller should immediately exit).
+#[cfg(windows)]
+pub fn try_handle_elevated_autostart_cli(args: &[String]) -> Option<i32> {
+    if let Some(pos) = args.iter().position(|a| a == "--spektr-register-autostart") {
+        let mode = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("minimized");
+        let norm_mode = normalize_autostart_mode(mode);
+        let Ok(exe) = std::env::current_exe() else {
+            return Some(1);
+        };
+        let exe_str = exe.to_string_lossy();
+        let clean_exe = exe_str.strip_prefix(r"\\?\").unwrap_or(&exe_str);
+        return Some(match register_autostart_task_com(clean_exe, norm_mode) {
+            Ok(()) => 0,
+            Err(_) => 1,
+        });
+    }
+    if args.iter().any(|a| a == "--spektr-delete-autostart") {
+        return Some(match delete_autostart_task_com() {
+            Ok(()) => 0,
+            Err(_) => 1,
+        });
+    }
+    None
+}
+
+#[cfg(not(windows))]
+pub fn try_handle_elevated_autostart_cli(_args: &[String]) -> Option<i32> {
+    None
 }
 
 #[cfg(windows)]
@@ -328,7 +541,8 @@ fn query_autostart_task() -> Option<AutostartConfig> {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
-    if let Ok(output) = Command::new("schtasks.exe")
+    let schtasks_path = crate::process_ops::system32_exe("schtasks.exe");
+    if let Ok(output) = Command::new(&schtasks_path)
         .args(["/Query", "/TN", AUTOSTART_TASK_NAME, "/XML"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -342,9 +556,10 @@ fn query_autostart_task() -> Option<AutostartConfig> {
     }
 
     if query_autostart_task_registry_exists() {
+        let mode = load_autostart_mode_pref().unwrap_or_else(|| "minimized".to_string());
         return Some(AutostartConfig {
             enabled: true,
-            mode: "minimized".to_string(),
+            mode,
             elevated: true,
         });
     }
@@ -392,33 +607,11 @@ fn remove_hkcu_run_entry() {
 
 #[cfg(windows)]
 fn create_elevated_autostart_task(clean_exe: &str, norm_mode: &str) -> Result<(), String> {
-    let user_sid = current_user_sid_string()?;
-    let working_dir = std::path::Path::new(clean_exe)
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-
-    let xml = build_autostart_task_xml(&user_sid, clean_exe, &working_dir, norm_mode);
-    let mut utf16_bytes = Vec::with_capacity(2 + xml.len() * 2);
-    utf16_bytes.extend_from_slice(&[0xFF, 0xFE]);
-    for unit in xml.encode_utf16() {
-        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+    if crate::process_ops::is_elevated() {
+        register_autostart_task_com(clean_exe, norm_mode)
+    } else {
+        run_elevated_self_autostart_helper(&["--spektr-register-autostart", norm_mode])
     }
-
-    let xml_path = std::env::temp_dir().join(format!(
-        "spektr_autostart_task_{}.xml",
-        std::process::id()
-    ));
-    std::fs::write(&xml_path, &utf16_bytes)
-        .map_err(|e| format!("Temporäre Aufgaben-XML konnte nicht geschrieben werden: {e}"))?;
-
-    let xml_path_str = xml_path.to_string_lossy().into_owned();
-    let res = run_schtasks(
-        &["/Create", "/TN", AUTOSTART_TASK_NAME, "/XML", &xml_path_str, "/F"],
-        true,
-    );
-    let _ = std::fs::remove_file(&xml_path);
-    res
 }
 
 #[cfg(windows)]
@@ -426,7 +619,11 @@ fn delete_autostart_task_if_present() -> Result<(), String> {
     if query_autostart_task().is_none() {
         return Ok(());
     }
-    run_schtasks(&["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"], true)
+    if crate::process_ops::is_elevated() {
+        delete_autostart_task_com()
+    } else {
+        run_elevated_self_autostart_helper(&["--spektr-delete-autostart"])
+    }
 }
 
 #[cfg(windows)]
@@ -438,9 +635,7 @@ pub fn get_autostart_config() -> AutostartConfig {
 
     use std::ffi::c_void;
     use windows::core::PCWSTR;
-    use windows::Win32::System::Registry::{
-        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ,
-    };
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
 
     let wide_subkey: Vec<u16> = RUN_KEY_PATH
         .encode_utf16()
@@ -515,6 +710,7 @@ pub fn set_autostart_config(
     };
 
     let norm_mode = normalize_autostart_mode(mode);
+    save_autostart_mode_pref(norm_mode);
 
     if !enabled {
         delete_autostart_task_if_present()?;
@@ -659,12 +855,17 @@ pub fn list_startup_entries() -> Vec<StartupEntry> {
         HKEY_LOCAL_MACHINE,
         "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
     );
+    let approved_hklm32 = read_startup_approved(
+        HKEY_LOCAL_MACHINE,
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run32",
+    );
 
     items.extend(read_run_key(
         HKEY_CURRENT_USER,
         "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
         "HKCU\\...\\Run",
         "Benutzer",
+        "HKCU_Run",
         &approved_hkcu,
     ));
 
@@ -673,6 +874,7 @@ pub fn list_startup_entries() -> Vec<StartupEntry> {
         "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
         "HKLM\\...\\Run",
         "System",
+        "HKLM_Run",
         &approved_hklm,
     ));
 
@@ -681,7 +883,8 @@ pub fn list_startup_entries() -> Vec<StartupEntry> {
         "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run",
         "HKLM\\WOW6432\\Run",
         "System (32-Bit)",
-        &approved_hklm,
+        "HKLM_Run32",
+        &approved_hklm32,
     ));
 
     // Also inspect current user Startup folder
@@ -717,7 +920,7 @@ pub fn list_startup_entries() -> Vec<StartupEntry> {
     // Read-only Task Scheduler Logon & Boot triggers from Registry (zero subprocesses)
     items.extend(read_task_scheduler_startup());
 
-    items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    items.sort_by_key(|a| a.name.to_lowercase());
     items
 }
 
@@ -824,7 +1027,9 @@ fn read_task_scheduler_startup() -> Vec<StartupEntry> {
                     .iter()
                     .position(|&c| c == 0)
                     .unwrap_or(u16_len);
-                let task_path = String::from_utf16_lossy(&path_buf[..end]).trim().to_string();
+                let task_path = String::from_utf16_lossy(&path_buf[..end])
+                    .trim()
+                    .to_string();
                 if task_path.is_empty() {
                     continue;
                 }
@@ -876,7 +1081,15 @@ fn read_startup_approved(
 
     unsafe {
         let mut hkey = HKEY::default();
-        if RegOpenKeyExW(root, PCWSTR(wide_subkey.as_ptr()), Some(0), KEY_READ, &mut hkey).is_err() {
+        if RegOpenKeyExW(
+            root,
+            PCWSTR(wide_subkey.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
             return map;
         }
 
@@ -922,9 +1135,11 @@ fn read_run_key(
     subkey: &str,
     location_label: &str,
     scope: &str,
+    approved_tag: &str,
     approved: &HashMap<String, bool>,
 ) -> Vec<StartupEntry> {
     use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_MORE_DATA;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, KEY_READ, REG_VALUE_TYPE,
     };
@@ -934,28 +1149,59 @@ fn read_run_key(
 
     unsafe {
         let mut hkey = HKEY::default();
-        if RegOpenKeyExW(root, PCWSTR(wide_subkey.as_ptr()), Some(0), KEY_READ, &mut hkey).is_err() {
+        if RegOpenKeyExW(
+            root,
+            PCWSTR(wide_subkey.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
             return entries;
         }
 
         let mut index = 0u32;
+        let mut data_buf: Vec<u16> = vec![0u16; 1024];
         loop {
             let mut name_buf = [0u16; 260];
             let mut name_len = name_buf.len() as u32;
-            let mut data_buf = [0u8; 2048];
-            let mut data_len = data_buf.len() as u32;
+            let mut data_len = (data_buf.len() * std::mem::size_of::<u16>()) as u32;
             let mut value_type = REG_VALUE_TYPE::default();
 
-            let res = RegEnumValueW(
+            let mut res = RegEnumValueW(
                 hkey,
                 index,
                 Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
                 &mut name_len,
                 None,
                 Some(&mut value_type.0),
-                Some(data_buf.as_mut_ptr()),
+                Some(data_buf.as_mut_ptr() as *mut u8),
                 Some(&mut data_len),
             );
+            if res == ERROR_MORE_DATA {
+                let needed_u16 = ((data_len as usize).div_ceil(2)).min(32_768);
+                if needed_u16 > data_buf.len() {
+                    data_buf.resize(needed_u16, 0);
+                    name_len = name_buf.len() as u32;
+                    data_len = (data_buf.len() * std::mem::size_of::<u16>()) as u32;
+                    res = RegEnumValueW(
+                        hkey,
+                        index,
+                        Some(windows::core::PWSTR(name_buf.as_mut_ptr())),
+                        &mut name_len,
+                        None,
+                        Some(&mut value_type.0),
+                        Some(data_buf.as_mut_ptr() as *mut u8),
+                        Some(&mut data_len),
+                    );
+                }
+            }
+            if res == ERROR_MORE_DATA {
+                // Entry still too large (>64 KB): skip this entry without aborting the rest.
+                index += 1;
+                continue;
+            }
             if res.is_err() {
                 break;
             }
@@ -966,10 +1212,8 @@ fn read_run_key(
                 continue;
             }
 
-            let u16_slice = std::slice::from_raw_parts(
-                data_buf.as_ptr() as *const u16,
-                (data_len as usize) / 2,
-            );
+            let u16_len = ((data_len as usize) / 2).min(data_buf.len());
+            let u16_slice = &data_buf[..u16_len];
             let end = u16_slice
                 .iter()
                 .position(|&c| c == 0)
@@ -985,11 +1229,7 @@ fn read_run_key(
                 location: location_label.to_string(),
                 scope: scope.to_string(),
                 enabled,
-                registry_subkey: if scope == "Benutzer" {
-                    "HKCU_Run".to_string()
-                } else {
-                    "HKLM_Run".to_string()
-                },
+                registry_subkey: approved_tag.to_string(),
             });
         }
 
@@ -1015,10 +1255,26 @@ pub fn toggle_startup_entry(name: &str, registry_subkey: &str, enable: bool) -> 
             HKEY_CURRENT_USER,
             "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder",
         ),
-        _ => (
+        "HKLM_Run" => (
             HKEY_LOCAL_MACHINE,
             "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
         ),
+        "HKLM_Run32" => (
+            HKEY_LOCAL_MACHINE,
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run32",
+        ),
+        "TaskScheduler" => {
+            return ActionResult {
+                ok: false,
+                message: "Task-Scheduler-Einträge können derzeit nur direkt in der Windows-Aufgabenplanung umgeschaltet werden.".into(),
+            };
+        }
+        other => {
+            return ActionResult {
+                ok: false,
+                message: format!("Unbekannter Autostart-Typ: {other}"),
+            };
+        }
     };
 
     let wide_path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
@@ -1079,6 +1335,7 @@ pub fn toggle_startup_entry(name: &str, registry_subkey: &str, enable: bool) -> 
 
 #[cfg(windows)]
 pub fn list_services() -> Vec<ServiceEntry> {
+    use windows::Win32::Foundation::{GetLastError, ERROR_MORE_DATA};
     use windows::Win32::System::Services::{
         CloseServiceHandle, EnumServicesStatusExW, OpenSCManagerW, ENUM_SERVICE_STATUS_PROCESSW,
         SC_ENUM_PROCESS_INFO, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_PAUSED, SERVICE_RUNNING,
@@ -1091,6 +1348,9 @@ pub fn list_services() -> Vec<ServiceEntry> {
         let Ok(scm) = OpenSCManagerW(None, None, SC_MANAGER_ENUMERATE_SERVICE) else {
             return list;
         };
+
+        // Open HKLM\SYSTEM\CurrentControlSet\Services once for fast read-only start_type lookups (no admin needed)
+        let services_key = open_services_registry_key();
 
         let mut bytes_needed: u32 = 0;
         let mut services_returned: u32 = 0;
@@ -1108,80 +1368,97 @@ pub fn list_services() -> Vec<ServiceEntry> {
             None,
         );
 
-        if bytes_needed > 0 {
-            let mut buffer = vec![0u8; bytes_needed as usize];
-            if EnumServicesStatusExW(
+        let mut buffer: Vec<u64> = Vec::new();
+        let mut pages = 0usize;
+        while bytes_needed > 0 && pages < 16 {
+            pages += 1;
+            let words = (bytes_needed as usize)
+                .saturating_add(4096)
+                .div_ceil(std::mem::size_of::<u64>());
+            if buffer.len() < words {
+                buffer.resize(words, 0);
+            }
+            let cap_bytes = buffer.len() * std::mem::size_of::<u64>();
+            let byte_slice =
+                std::slice::from_raw_parts_mut(buffer.as_mut_ptr() as *mut u8, cap_bytes);
+
+            bytes_needed = 0;
+            services_returned = 0;
+            let res = EnumServicesStatusExW(
                 scm,
                 SC_ENUM_PROCESS_INFO,
                 SERVICE_WIN32,
                 SERVICE_STATE_ALL,
-                Some(&mut buffer),
+                Some(byte_slice),
                 &mut bytes_needed,
                 &mut services_returned,
                 Some(&mut resume_handle),
                 None,
-            )
-            .is_ok()
-            {
-                let entries = std::slice::from_raw_parts(
-                    buffer.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW,
-                    services_returned as usize,
-                );
+            );
+            let more = res.is_err() && GetLastError() == ERROR_MORE_DATA;
+            if res.is_err() && !more {
+                break;
+            }
 
-                // Open HKLM\SYSTEM\CurrentControlSet\Services once for fast read-only start_type lookups (no admin needed)
-                let services_key = open_services_registry_key();
+            let max_entries = cap_bytes / std::mem::size_of::<ENUM_SERVICE_STATUS_PROCESSW>();
+            let safe_count = (services_returned as usize).min(max_entries);
+            let entries = std::slice::from_raw_parts(
+                buffer.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW,
+                safe_count,
+            );
 
-                for svc in entries {
-                    let name = svc
-                        .lpServiceName
-                        .to_string()
-                        .unwrap_or_default();
-                    let display_name = svc
-                        .lpDisplayName
-                        .to_string()
-                        .unwrap_or_else(|_| name.clone());
-                    let status = match svc.ServiceStatusProcess.dwCurrentState {
-                        SERVICE_RUNNING => "Aktiv",
-                        SERVICE_STOPPED => "Gestoppt",
-                        SERVICE_PAUSED => "Pausiert",
-                        SERVICE_START_PENDING => "Startet...",
-                        SERVICE_STOP_PENDING => "Stoppt...",
-                        _ => "Unbekannt",
-                    }
-                    .to_string();
-                    let pid = if svc.ServiceStatusProcess.dwProcessId > 0 {
-                        Some(svc.ServiceStatusProcess.dwProcessId)
-                    } else {
-                        None
-                    };
-                    let start_type = services_key
-                        .as_ref()
-                        .and_then(|&hk| read_service_start_type(hk, &name));
-
-                    list.push(ServiceEntry {
-                        name,
-                        display_name,
-                        status,
-                        pid,
-                        start_type,
-                    });
+            for svc in entries {
+                let name = svc.lpServiceName.to_string().unwrap_or_default();
+                let display_name = svc
+                    .lpDisplayName
+                    .to_string()
+                    .unwrap_or_else(|_| name.clone());
+                let status = match svc.ServiceStatusProcess.dwCurrentState {
+                    SERVICE_RUNNING => "Aktiv",
+                    SERVICE_STOPPED => "Gestoppt",
+                    SERVICE_PAUSED => "Pausiert",
+                    SERVICE_START_PENDING => "Startet...",
+                    SERVICE_STOP_PENDING => "Stoppt...",
+                    _ => "Unbekannt",
                 }
+                .to_string();
+                let pid = if svc.ServiceStatusProcess.dwProcessId > 0 {
+                    Some(svc.ServiceStatusProcess.dwProcessId)
+                } else {
+                    None
+                };
+                let start_type = services_key
+                    .as_ref()
+                    .and_then(|&hk| read_service_start_type(hk, &name));
 
-                if let Some(hk) = services_key {
-                    let _ = windows::Win32::System::Registry::RegCloseKey(hk);
-                }
+                list.push(ServiceEntry {
+                    name,
+                    display_name,
+                    status,
+                    pid,
+                    start_type,
+                });
+            }
+
+            if !more {
+                break;
             }
         }
 
+        if let Some(hk) = services_key {
+            let _ = windows::Win32::System::Registry::RegCloseKey(hk);
+        }
         let _ = CloseServiceHandle(scm);
     }
 
     list.sort_by(|a, b| {
         let a_running = a.status == "Aktiv";
         let b_running = b.status == "Aktiv";
-        b_running
-            .cmp(&a_running)
-            .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+        b_running.cmp(&a_running).then_with(|| {
+            a.display_name
+                .to_lowercase()
+                .cmp(&b.display_name.to_lowercase())
+        })
     });
     list
 }
@@ -1251,9 +1528,11 @@ fn read_service_start_type(
 #[cfg(windows)]
 pub fn control_service(service_name: &str, action: &str) -> ActionResult {
     use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SERVICE_NOT_ACTIVE;
     use windows::Win32::System::Services::{
-        CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, StartServiceW,
-        SC_MANAGER_CONNECT, SERVICE_CONTROL_STOP, SERVICE_START, SERVICE_STATUS, SERVICE_STOP,
+        CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+        StartServiceW, SC_MANAGER_CONNECT, SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS,
+        SERVICE_START, SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED,
     };
 
     let wide_name: Vec<u16> = service_name
@@ -1272,7 +1551,7 @@ pub fn control_service(service_name: &str, action: &str) -> ActionResult {
         let access = match action {
             "start" => SERVICE_START,
             "stop" => SERVICE_STOP,
-            "restart" => SERVICE_START | SERVICE_STOP,
+            "restart" => SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS,
             _ => {
                 let _ = CloseServiceHandle(scm);
                 return ActionResult {
@@ -1318,8 +1597,33 @@ pub fn control_service(service_name: &str, action: &str) -> ActionResult {
             }
             "restart" => {
                 let mut status = SERVICE_STATUS::default();
-                let _ = ControlService(service, SERVICE_CONTROL_STOP, &mut status);
-                std::thread::sleep(std::time::Duration::from_millis(800));
+                let stop_res = ControlService(service, SERVICE_CONTROL_STOP, &mut status);
+                let stop_failed = match stop_res {
+                    Ok(_) => false,
+                    Err(e) if e.code() == ERROR_SERVICE_NOT_ACTIVE.to_hresult() => false,
+                    Err(e) => {
+                        let _ = CloseServiceHandle(service);
+                        let _ = CloseServiceHandle(scm);
+                        return ActionResult {
+                            ok: false,
+                            message: format!("Stop vor Neustart fehlgeschlagen: {e}"),
+                        };
+                    }
+                };
+                if !stop_failed {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    loop {
+                        if QueryServiceStatus(service, &mut status).is_ok()
+                            && status.dwCurrentState == SERVICE_STOPPED
+                        {
+                            break;
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                }
                 match StartServiceW(service, None) {
                     Ok(_) => ActionResult {
                         ok: true,
@@ -1432,8 +1736,11 @@ mod tests {
 
     #[test]
     fn parse_autostart_task_xml_detects_disabled_and_modes() {
-        let xml_max = build_autostart_task_xml("S-1-5-21-1", r#"C:\app.exe"#, r#"C:\"#, "maximized")
-            .replace("<Enabled>true</Enabled>\n    <Hidden>", "<Enabled>false</Enabled>\n    <Hidden>");
+        let xml_max =
+            build_autostart_task_xml("S-1-5-21-1", r#"C:\app.exe"#, r#"C:\"#, "maximized").replace(
+                "<Enabled>true</Enabled>\n    <Hidden>",
+                "<Enabled>false</Enabled>\n    <Hidden>",
+            );
         let parsed_max = parse_autostart_task_xml(&xml_max);
         assert!(!parsed_max.enabled);
         assert!(parsed_max.elevated);

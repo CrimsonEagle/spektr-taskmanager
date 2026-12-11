@@ -556,6 +556,9 @@ export const de = {
   "tools.rules.ecoOff": "Aus",
   "tools.rules.edit": "Bearbeiten",
   "tools.rules.delete": "Regel löschen",
+  "tools.services.empty": "Keine passenden Dienste gefunden.",
+  "common.truncatedNotice": "Zeige {shown} von {total} Einträgen — Suche zum Eingrenzen verwenden.",
+  "perf.avgPrefix": "Ø",
 } as const;
 
 export type TranslationKey = keyof typeof de;
