@@ -89,7 +89,7 @@ impl RamHistoryStore {
         });
 
         // Periodically prune interned metadata for processes no longer present in the ring buffer.
-        if seq % 60 == 0 {
+        if seq.is_multiple_of(60) {
             if let Some(oldest) = self.ticks.front() {
                 let oldest_seq = oldest.seq;
                 self.meta.retain(|_, m| m.last_tick_seq >= oldest_seq);
@@ -522,11 +522,19 @@ mod tests {
         assert!(!diff.changes.iter().any(|c| c.name == "stable.exe"));
 
         // Verify PID 20 was cleanly separated into exited old_app.exe and started new_app.exe
-        let old_app = diff.changes.iter().find(|c| c.name == "old_app.exe").unwrap();
+        let old_app = diff
+            .changes
+            .iter()
+            .find(|c| c.name == "old_app.exe")
+            .unwrap();
         assert_eq!(old_app.status, "exited");
         assert_eq!(old_app.delta_bytes, -(300 * mb as i64));
 
-        let new_app = diff.changes.iter().find(|c| c.name == "new_app.exe").unwrap();
+        let new_app = diff
+            .changes
+            .iter()
+            .find(|c| c.name == "new_app.exe")
+            .unwrap();
         assert_eq!(new_app.status, "started");
         assert_eq!(new_app.delta_bytes, 250 * mb as i64);
 
@@ -534,7 +542,11 @@ mod tests {
         assert_eq!(rustc.status, "transient");
         assert_eq!(rustc.peak_bytes, 600 * mb);
 
-        let chrome = diff.changes.iter().find(|c| c.name == "chrome.exe").unwrap();
+        let chrome = diff
+            .changes
+            .iter()
+            .find(|c| c.name == "chrome.exe")
+            .unwrap();
         assert_eq!(chrome.status, "grew");
         assert_eq!(chrome.delta_bytes, 400 * mb as i64);
 
