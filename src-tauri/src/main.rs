@@ -10,6 +10,7 @@ mod net_etw;
 mod network;
 mod process_inspect;
 mod process_ops;
+mod ram_history;
 mod rules;
 mod single_instance;
 mod startup_services;
@@ -21,7 +22,7 @@ mod win_cpu;
 use models::{
     ActionResult, AdminPreferenceResult, AutostartConfig, FileLockEntry, HistoryPoint,
     NetworkConnectionEntry, ProcessAffinityInfo, ProcessEnvInfo, ProcessModulesThreads,
-    ProcessRule, ProcessSecurityInfo, ServiceEntry, StartupEntry, TelemetrySnapshot,
+    ProcessRule, ProcessSecurityInfo, RamRangeDiff, ServiceEntry, StartupEntry, TelemetrySnapshot,
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -152,6 +153,7 @@ pub struct AppState {
     pub engine: Arc<Mutex<Option<TelemetryEngine>>>,
     pub latest: Arc<Mutex<Option<Arc<TelemetrySnapshot>>>>,
     pub history: Arc<RwLock<VecDeque<HistoryPoint>>>,
+    pub ram_history: Arc<RwLock<ram_history::RamHistoryStore>>,
     pub refresh_ms: Arc<Mutex<u64>>,
     pub ui_state: Arc<Mutex<UiState>>,
     pub wake_signal: Arc<(Mutex<u64>, Condvar)>,
@@ -509,6 +511,19 @@ fn get_history(state: State<'_, AppState>) -> Vec<HistoryPoint> {
         .read()
         .map(|h| h.iter().cloned().collect())
         .unwrap_or_default()
+}
+
+#[tauri::command]
+fn get_ram_range_diff(
+    start_ms: i64,
+    end_ms: i64,
+    state: State<'_, AppState>,
+) -> Option<RamRangeDiff> {
+    state
+        .ram_history
+        .read()
+        .ok()
+        .and_then(|store| store.compute_diff(start_ms, end_ms))
 }
 
 #[tauri::command]
@@ -1338,6 +1353,8 @@ fn main() {
     let latest: Arc<Mutex<Option<Arc<TelemetrySnapshot>>>> = Arc::new(Mutex::new(None));
     let history: Arc<RwLock<VecDeque<HistoryPoint>>> =
         Arc::new(RwLock::new(VecDeque::with_capacity(MAX_HISTORY_CACHE + 1)));
+    let ram_history: Arc<RwLock<ram_history::RamHistoryStore>> =
+        Arc::new(RwLock::new(ram_history::RamHistoryStore::new()));
     let refresh_ms = Arc::new(Mutex::new(1000u64));
     let ui_state = Arc::new(Mutex::new(UiState::default()));
     let wake_signal = Arc::new((Mutex::new(0u64), Condvar::new()));
@@ -1363,6 +1380,7 @@ fn main() {
     let bg_engine = Arc::clone(&engine);
     let bg_latest = Arc::clone(&latest);
     let bg_history = Arc::clone(&history);
+    let bg_ram_history = Arc::clone(&ram_history);
     let bg_refresh = Arc::clone(&refresh_ms);
     let bg_ui_state = Arc::clone(&ui_state);
     let bg_wake = Arc::clone(&wake_signal);
@@ -1388,6 +1406,7 @@ fn main() {
             engine,
             latest,
             history,
+            ram_history,
             refresh_ms,
             ui_state,
             wake_signal,
@@ -1538,8 +1557,12 @@ fn main() {
                     // Short warm-up sleep so initial CPU delta is accurate
                     std::thread::sleep(std::time::Duration::from_millis(200));
                     let first_snap = Arc::new(eng.collect());
+                    let first_starts = eng.pid_start_times();
                     if let Ok(mut hist) = bg_history.write() {
                         hist.push_back(first_snap.latest_point.clone());
+                    }
+                    if let Ok(mut rh) = bg_ram_history.write() {
+                        rh.record_snapshot(&first_snap, &first_starts);
                     }
                     if let Ok(mut lat) = bg_latest.lock() {
                         *lat = Some(Arc::clone(&first_snap));
@@ -1620,6 +1643,9 @@ fn main() {
                                     hist.pop_front();
                                 }
                                 hist.push_back(snap_arc.latest_point.clone());
+                            }
+                            if let Ok(mut rh) = bg_ram_history.write() {
+                                rh.record_snapshot(&snap_arc, &pid_start_times);
                             }
                             if let Ok(mut lat) = bg_latest.lock() {
                                 *lat = Some(Arc::clone(&snap_arc));
@@ -1715,6 +1741,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
             get_history,
+            get_ram_range_diff,
             set_refresh_interval,
             get_ui_state,
             set_ui_state,

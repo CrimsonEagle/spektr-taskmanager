@@ -15,6 +15,7 @@ import {
   ProcessModulesThreads,
   ProcessRule,
   ProcessSecurityInfo,
+  RamRangeDiff,
   ResolvedTheme,
   RuleAlertEvent,
   ServiceEntry,
@@ -25,6 +26,8 @@ import {
 export const api = {
   getSnapshot: () => invoke<TelemetrySnapshot | null>("get_snapshot"),
   getHistory: () => invoke<HistoryPoint[]>("get_history"),
+  getRamRangeDiff: (startMs: number, endMs: number) =>
+    invoke<RamRangeDiff | null>("get_ram_range_diff", { startMs, endMs }),
   setRefreshInterval: (ms: number) => invoke<ActionResult>("set_refresh_interval", { ms }),
   setTelemetryPaused: (paused: boolean) =>
     invoke<void>("set_telemetry_paused", { paused }),

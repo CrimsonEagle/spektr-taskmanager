@@ -12,6 +12,25 @@ export function formatBytes(bytes: number, decimals = 1): string {
   return `${val.toFixed(idx === 0 ? 0 : decimals)} ${units[idx]}`;
 }
 
+export function formatSignedBytes(bytes: number, decimals = 1): string {
+  if (!Number.isFinite(bytes) || bytes === 0) return "0 B";
+  const sign = bytes > 0 ? "+" : "-";
+  return `${sign}${formatBytes(Math.abs(bytes), decimals)}`;
+}
+
+export function formatRamAxisGb(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 GB";
+  const gb = bytes / (1024 * 1024 * 1024);
+  if (gb < 1) {
+    const mb = bytes / (1024 * 1024);
+    return `${Math.round(mb)} MB`;
+  }
+  if (gb >= 100 || Math.abs(gb - Math.round(gb)) < 0.05) {
+    return `${Math.round(gb)} GB`;
+  }
+  return `${gb.toFixed(1)} GB`;
+}
+
 export function formatSpeed(bytesPerSec: number): string {
   if (!Number.isFinite(bytesPerSec) || bytesPerSec < 100) return "0 KB/s";
   if (bytesPerSec < 10 * 1024) {

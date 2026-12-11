@@ -221,6 +221,8 @@ pub struct HistoryPoint {
     pub timestamp_ms: i64,
     pub cpu_percent: f32,
     pub ram_percent: f32,
+    #[serde(default)]
+    pub ram_used_bytes: u64,
     pub gpu_percent: f32,
     pub disk_mb_per_sec: f32,
     #[serde(default)]
@@ -242,6 +244,51 @@ pub struct HistoryPoint {
     pub top_gpu: Vec<BlameProcess>,
     pub top_disk: Vec<BlameProcess>,
     pub top_net: Vec<BlameProcess>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RamProcessChange {
+    pub pid: u32,
+    pub name: String,
+    pub subtitle: String,
+    pub category: String,
+    /// "started" | "exited" | "grew" | "shrank" | "transient" | "unchanged"
+    pub status: String,
+    pub start_bytes: u64,
+    pub end_bytes: u64,
+    pub delta_bytes: i64,
+    pub peak_bytes: u64,
+    pub min_bytes: u64,
+    pub first_seen_ms: i64,
+    pub last_seen_ms: i64,
+    pub samples: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RamRangeDiff {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub sample_count: usize,
+    pub start_used_bytes: u64,
+    pub end_used_bytes: u64,
+    pub delta_used_bytes: i64,
+    pub peak_used_bytes: u64,
+    pub min_used_bytes: u64,
+    pub total_bytes: u64,
+    pub start_percent: f32,
+    pub end_percent: f32,
+    pub started_count: usize,
+    pub exited_count: usize,
+    pub transient_count: usize,
+    pub grew_count: usize,
+    pub shrank_count: usize,
+    pub started_total_bytes: u64,
+    pub exited_total_bytes: u64,
+    pub grew_total_bytes: u64,
+    pub shrank_total_bytes: u64,
+    pub changes: Vec<RamProcessChange>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

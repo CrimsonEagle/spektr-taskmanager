@@ -27,6 +27,8 @@ import {
   escapeCsvCell,
   escapeMdCell,
   formatBytes,
+  formatRamAxisGb,
+  formatSignedBytes,
   formatSpeed,
   formatTimeShort,
   getCategoryMeta,
@@ -38,6 +40,8 @@ import {
   HistoryPoint,
   PerformanceMetric,
   ProcessCategory,
+  RamProcessChange,
+  RamRangeDiff,
   TelemetrySnapshot,
   TimeRange,
 } from "../types/telemetry";
@@ -57,6 +61,7 @@ interface PerformanceViewProps {
 type MetricKey = "cpu" | "ram" | "gpu" | "disk" | "net";
 type TimeWindow = 60 | 300 | 900;
 type GpuSeriesKey = "overall" | "3d" | "copy" | "encode" | "decode";
+type RamDiffFilter = "all" | "started" | "exited" | "changed" | "transient";
 
 const GPU_SERIES_META: Record<
   GpuSeriesKey,
@@ -244,6 +249,8 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
   ]);
   const [selectedRange, setSelectedRange] = useState<TimeRange | null>(null);
   const [hoverPoint, setHoverPoint] = useState<HistoryPoint | null>(null);
+  const [ramRangeDiff, setRamRangeDiff] = useState<RamRangeDiff | null>(null);
+  const [ramDiffFilter, setRamDiffFilter] = useState<RamDiffFilter>("all");
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [showAllProcesses, setShowAllProcesses] = useState(false);
   const [defaultProcessLimit, setDefaultProcessLimit] = useState(5);
@@ -417,6 +424,95 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
 
   const isRangeMode = activePoints.length > 1;
   const isPinned = selectedRange !== null;
+  const isRamRangeDiffMode = metric === "ram" && isRangeMode;
+
+  const totalRamBytes = snapshot.memory.totalBytes;
+  const getPointRamBytes = useCallback(
+    (pt: HistoryPoint): number => {
+      if (pt.ramUsedBytes && pt.ramUsedBytes > 0) return pt.ramUsedBytes;
+      if (totalRamBytes > 0) return Math.round((pt.ramPercent / 100) * totalRamBytes);
+      return 0;
+    },
+    [totalRamBytes]
+  );
+
+  const ramSecondaryYTickFormatter = useMemo(() => {
+    if (metric !== "ram" || totalRamBytes <= 0) return undefined;
+    return (pct: number) => formatRamAxisGb((pct / 100) * totalRamBytes);
+  }, [metric, totalRamBytes]);
+
+  const ramFormatPointValue = useMemo(() => {
+    if (metric !== "ram") return undefined;
+    return (pt: HistoryPoint, val: number) =>
+      `${val.toFixed(1)}% · ${formatBytes(getPointRamBytes(pt))}`;
+  }, [metric, getPointRamBytes]);
+
+  const ramFormatRangeSub = useMemo(() => {
+    if (metric !== "ram") return undefined;
+    return (start: HistoryPoint, end: HistoryPoint, spanSec: number) => {
+      const delta = getPointRamBytes(end) - getPointRamBytes(start);
+      return `${spanSec}s · ${formatSignedBytes(delta)}`;
+    };
+  }, [metric, getPointRamBytes]);
+
+  useEffect(() => {
+    setRamDiffFilter("all");
+    if (
+      metric !== "ram" ||
+      !selectedRange ||
+      selectedRange.endMs <= selectedRange.startMs
+    ) {
+      setRamRangeDiff(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .getRamRangeDiff(selectedRange.startMs, selectedRange.endMs)
+      .then((diff) => {
+        if (!cancelled) setRamRangeDiff(diff);
+      })
+      .catch((err) => {
+        console.error("Failed to compute RAM range diff:", err);
+        if (!cancelled) setRamRangeDiff(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [metric, selectedRange]);
+
+  const filteredRamChanges = useMemo<RamProcessChange[]>(() => {
+    if (!ramRangeDiff) return [];
+    const list = ramRangeDiff.changes;
+    switch (ramDiffFilter) {
+      case "started":
+        return list.filter((c) => c.status === "started");
+      case "exited":
+        return list.filter((c) => c.status === "exited");
+      case "changed":
+        return list.filter(
+          (c) =>
+            c.status === "grew" ||
+            c.status === "shrank" ||
+            c.status === "unchanged"
+        );
+      case "transient":
+        return list.filter((c) => c.status === "transient");
+      default:
+        return list;
+    }
+  }, [ramRangeDiff, ramDiffFilter]);
+
+  const maxRamImpactInList = useMemo(() => {
+    let maxVal = 1024 * 1024;
+    for (const c of filteredRamChanges) {
+      const imp =
+        c.status === "transient" || c.status === "unchanged"
+          ? c.peakBytes
+          : Math.abs(c.deltaBytes);
+      if (imp > maxVal) maxVal = imp;
+    }
+    return maxVal;
+  }, [filteredRamChanges]);
 
   const computeAnalytics = useCallback(
     (points: HistoryPoint[]) => {
@@ -658,6 +754,46 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
 
   const isLiveMode = !isPinned && !hoverPoint;
 
+  const activeRamUsedBytes = isLiveMode
+    ? snapshot.memory.usedBytes
+    : getPointRamBytes(activePoints[0]);
+
+  const ramRangeStartBytes = ramRangeDiff
+    ? ramRangeDiff.startUsedBytes
+    : getPointRamBytes(activePoints[0]);
+  const ramRangeEndBytes = ramRangeDiff
+    ? ramRangeDiff.endUsedBytes
+    : getPointRamBytes(activePoints[activePoints.length - 1]);
+  const ramRangeDeltaBytes = ramRangeDiff
+    ? ramRangeDiff.deltaUsedBytes
+    : ramRangeEndBytes - ramRangeStartBytes;
+  const ramRangePeakBytes = ramRangeDiff
+    ? ramRangeDiff.peakUsedBytes
+    : activePoints.reduce((acc, p) => Math.max(acc, getPointRamBytes(p)), 0);
+  const ramRangeStartPct = ramRangeDiff
+    ? ramRangeDiff.startPercent
+    : activePoints[0].ramPercent;
+  const ramRangeEndPct = ramRangeDiff
+    ? ramRangeDiff.endPercent
+    : activePoints[activePoints.length - 1].ramPercent;
+  const ramRangeDeltaPct = ramRangeEndPct - ramRangeStartPct;
+  const ramDeltaColor =
+    ramRangeDeltaBytes > 0
+      ? "var(--accent-danger)"
+      : ramRangeDeltaBytes < 0
+        ? "#10b981"
+        : "var(--accent-ram)";
+
+  const ramDiffChangedCount = useMemo(() => {
+    if (!ramRangeDiff) return 0;
+    return ramRangeDiff.changes.filter(
+      (c) =>
+        c.status === "grew" ||
+        c.status === "shrank" ||
+        c.status === "unchanged"
+    ).length;
+  }, [ramRangeDiff]);
+
   // Expandable process list: in Live mode up to 30 live processes from snapshot.processes;
   // in History/Range mode all unique aggregated BlameProcesses from the selected window.
   const { displayedProcesses, totalAvailableProcesses } = useMemo(() => {
@@ -855,6 +991,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
               maxNetKbPerSec: Number(expAnalytics.maxNet.toFixed(2)),
             },
             topProcesses: expAnalytics.topProcesses,
+            ...(metric === "ram" && ramRangeDiff ? { ramRangeDiff } : {}),
             spikes: exportPoints
               .filter((p) => p.isSpike)
               .map((p) => ({
@@ -862,12 +999,14 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
                 reason: p.spikeReason,
                 cpuPercent: p.cpuPercent,
                 ramPercent: p.ramPercent,
+                ramUsedBytes: getPointRamBytes(p),
                 gpuPercent: p.gpuPercent,
               })),
             series: exportPoints.map((p) => ({
               timestampMs: p.timestampMs,
               cpuPercent: p.cpuPercent,
               ramPercent: p.ramPercent,
+              ramUsedBytes: getPointRamBytes(p),
               gpuPercent: p.gpuPercent,
               diskMbPerSec: p.diskMbPerSec,
               netKbPerSec: p.netKbPerSec,
@@ -893,19 +1032,36 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
           `- **Host**: ${escapeMdCell(snapshot.system.hostname)} (${escapeMdCell(snapshot.system.osName)})`,
           `- **${t("perf.export.mdRange")}**: ${formatTimeShort(expAnalytics.startMs, language)} – ${formatTimeShort(expAnalytics.endMs, language)} (${exportPoints.length} Samples)`,
           `- **CPU**: ${avgLabel} ${expAnalytics.avgCpu.toFixed(1)}% / Max ${expAnalytics.maxCpu.toFixed(1)}%`,
-          `- **RAM**: ${avgLabel} ${expAnalytics.avgRam.toFixed(1)}% / Max ${expAnalytics.maxRam.toFixed(1)}%`,
+          `- **RAM**: ${
+            metric === "ram" && ramRangeDiff
+              ? `${formatBytes(ramRangeDiff.startUsedBytes)} (${ramRangeDiff.startPercent.toFixed(1)}%) → ${formatBytes(ramRangeDiff.endUsedBytes)} (${ramRangeDiff.endPercent.toFixed(1)}%) · Delta ${formatSignedBytes(ramRangeDiff.deltaUsedBytes)} / Peak ${formatBytes(ramRangeDiff.peakUsedBytes)}`
+              : `${avgLabel} ${expAnalytics.avgRam.toFixed(1)}% (${formatBytes((expAnalytics.avgRam / 100) * totalRamBytes)}) / Max ${expAnalytics.maxRam.toFixed(1)}% (${formatBytes((expAnalytics.maxRam / 100) * totalRamBytes)})`
+          }`,
           `- **GPU**: ${avgLabel} ${expAnalytics.avgGpu.toFixed(1)}% / Max ${expAnalytics.maxGpu.toFixed(1)}%`,
           `- **Disk**: ${avgLabel} ${expAnalytics.avgDisk.toFixed(1)} MB/s / Peak ${expAnalytics.maxDisk.toFixed(1)} MB/s`,
           `- **${t("perf.metric.net")}**: ${avgLabel} ${expAnalytics.avgNet.toFixed(0)} KB/s / Peak ${expAnalytics.maxNet.toFixed(0)} KB/s`,
           "",
-          t("perf.export.mdTopProcs", { metric: metricConfig.label }),
-          "",
-          t("perf.export.mdTableHeader"),
-          "|---|---:|---:|---:|---:|",
-          ...expAnalytics.topProcesses.map(
-            (p) =>
-              `| ${escapeMdCell(p.name)} | ${p.pid} | ${p.avgCpu.toFixed(1)}% | ${p.maxCpu.toFixed(1)}% | ${formatBytes(p.avgRamBytes)} |`
-          ),
+          ...(metric === "ram" && ramRangeDiff
+            ? [
+                t("perf.export.mdRamDiff"),
+                "",
+                t("perf.export.mdRamDiffHeader"),
+                "|---|---:|---|---:|---:|---:|---:|",
+                ...ramRangeDiff.changes.slice(0, 40).map(
+                  (c) =>
+                    `| ${escapeMdCell(c.name)} | ${c.pid} | ${c.status} | ${formatBytes(c.startBytes)} | ${formatBytes(c.endBytes)} | ${formatSignedBytes(c.deltaBytes)} | ${formatBytes(c.peakBytes)} |`
+                ),
+              ]
+            : [
+                t("perf.export.mdTopProcs", { metric: metricConfig.label }),
+                "",
+                t("perf.export.mdTableHeader"),
+                "|---|---:|---:|---:|---:|",
+                ...expAnalytics.topProcesses.map(
+                  (p) =>
+                    `| ${escapeMdCell(p.name)} | ${p.pid} | ${p.avgCpu.toFixed(1)}% | ${p.maxCpu.toFixed(1)}% | ${formatBytes(p.avgRamBytes)} |`
+                ),
+              ]),
         ];
         if (spikesList.length > 0) {
           mdLines.push(
@@ -1202,6 +1358,19 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
                   </button>
                 </div>
               )}
+              {metric === "ram" && (
+                <div
+                  className="text-xs font-semibold tabular-nums whitespace-nowrap px-2 py-0.5 rounded-lg border"
+                  style={{
+                    backgroundColor: "var(--bg-subtle)",
+                    borderColor: "var(--border-subtle)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  {formatBytes(snapshot.memory.usedBytes)} /{" "}
+                  {formatBytes(snapshot.memory.totalBytes)}
+                </div>
+              )}
               <div
                 className="text-2xl font-bold tabular-nums shrink-0 min-w-[88px] text-right whitespace-nowrap"
                 style={{ color: metricConfig.color }}
@@ -1223,6 +1392,9 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
               selectedRange={selectedRange}
               onSelectRange={setSelectedRange}
               onHoverPoint={setHoverPoint}
+              secondaryYTickFormatter={ramSecondaryYTickFormatter}
+              formatPointValue={ramFormatPointValue}
+              formatRangeSub={ramFormatRangeSub}
             />
           </div>
 
@@ -1252,6 +1424,18 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
                       {formatTimeShort(analytics.endMs, language)}
                     </strong>{" "}
                     ({analytics.durationSec}s)
+                    {metric === "ram" && (
+                      <>
+                        {" · "}
+                        <span>
+                          {formatBytes(ramRangeStartBytes)} →{" "}
+                          {formatBytes(ramRangeEndBytes)}
+                        </span>{" "}
+                        <strong style={{ color: ramDeltaColor }}>
+                          ({formatSignedBytes(ramRangeDeltaBytes)})
+                        </strong>
+                      </>
+                    )}
                   </>
                 ) : (
                   <>
@@ -1259,6 +1443,14 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
                     <strong>
                       {formatTimeShort(analytics.startMs, language)}
                     </strong>
+                    {metric === "ram" && (
+                      <>
+                        {" — "}
+                        {analytics.avgRam.toFixed(1)}% (
+                        {formatBytes(activeRamUsedBytes)} /{" "}
+                        {formatBytes(totalRamBytes)})
+                      </>
+                    )}
                   </>
                 )
               ) : hoverPoint ? (
@@ -1267,8 +1459,10 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
                   <strong style={{ color: "var(--text-primary)" }}>
                     {formatTimeShort(hoverPoint.timestampMs, language)}
                   </strong>{" "}
-                  — {metricConfig.selector(hoverPoint).toFixed(1)}{" "}
-                  {metricConfig.unit}
+                  —{" "}
+                  {metric === "ram"
+                    ? `${hoverPoint.ramPercent.toFixed(1)}% (${formatBytes(getPointRamBytes(hoverPoint))} / ${formatBytes(totalRamBytes)})`
+                    : `${metricConfig.selector(hoverPoint).toFixed(1)} ${metricConfig.unit}`}
                 </>
               ) : (
                 t("perf.status.liveHint")
@@ -1380,9 +1574,11 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
                   style={{ color: metricConfig.color }}
                 />
                 <span className="truncate">
-                  {isRangeMode
-                    ? t("perf.panel.rangeTitle")
-                    : t("perf.panel.liveTitle")}
+                  {isRamRangeDiffMode
+                    ? t("perf.panel.ramDiffTitle")
+                    : isRangeMode
+                      ? t("perf.panel.rangeTitle")
+                      : t("perf.panel.liveTitle")}
                 </span>
               </h3>
               <p
@@ -1450,15 +1646,23 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
                 className="text-[10px] whitespace-nowrap truncate"
                 style={{ color: "var(--text-muted)" }}
               >
-                RAM {isRangeMode ? `(${t("perf.avgPrefix")} / Max)` : ""}
+                {isRamRangeDiffMode
+                  ? "RAM (Δ)"
+                  : isRangeMode
+                    ? `RAM (${t("perf.avgPrefix")} / Max)`
+                    : `RAM · ${formatBytes(activeRamUsedBytes)}`}
               </div>
               <div
                 className="text-xs font-bold mt-0.5 whitespace-nowrap truncate"
-                style={{ color: "var(--accent-ram)" }}
+                style={{
+                  color: isRamRangeDiffMode ? ramDeltaColor : "var(--accent-ram)",
+                }}
               >
-                {isRangeMode
-                  ? `${analytics.avgRam.toFixed(0)}% / ${analytics.maxRam.toFixed(0)}%`
-                  : `${analytics.avgRam.toFixed(1)}%`}
+                {isRamRangeDiffMode
+                  ? formatSignedBytes(ramRangeDeltaBytes)
+                  : isRangeMode
+                    ? `${analytics.avgRam.toFixed(0)}% / ${analytics.maxRam.toFixed(0)}%`
+                    : `${analytics.avgRam.toFixed(1)}%`}
               </div>
             </div>
             <div
@@ -1519,8 +1723,91 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
             </div>
           )}
 
-          {/* Extra RAM Commit & Pool details when RAM tab is selected */}
+          {/* Extra RAM Range Delta summary when RAM range is selected */}
+          {isRamRangeDiffMode && (
+            <div
+              className="shrink-0 px-3 py-2 rounded-lg border text-[11px] flex flex-col gap-1 tabular-nums"
+              style={{
+                backgroundColor: "var(--bg-subtle)",
+                borderColor: "var(--border-subtle)",
+              }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate" style={{ color: "var(--text-muted)" }}>
+                  {t("perf.ram.rangeFlow")}
+                </span>
+                <span className="font-semibold shrink-0 whitespace-nowrap">
+                  {formatBytes(ramRangeStartBytes)} ({ramRangeStartPct.toFixed(0)}%) →{" "}
+                  {formatBytes(ramRangeEndBytes)} ({ramRangeEndPct.toFixed(0)}%)
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate" style={{ color: "var(--text-muted)" }}>
+                  {t("perf.ram.rangeDelta")}
+                </span>
+                <span
+                  className="font-bold shrink-0 whitespace-nowrap"
+                  style={{ color: ramDeltaColor }}
+                >
+                  {formatSignedBytes(ramRangeDeltaBytes)} (
+                  {ramRangeDeltaPct >= 0 ? "+" : ""}
+                  {ramRangeDeltaPct.toFixed(1)}%)
+                  {ramRangePeakBytes >
+                    Math.max(ramRangeStartBytes, ramRangeEndBytes) +
+                      16 * 1024 * 1024 && (
+                    <span
+                      className="font-medium ml-1.5"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      · {t("perf.ram.rangePeak")} {formatBytes(ramRangePeakBytes)}
+                    </span>
+                  )}
+                </span>
+              </div>
+              {ramRangeDiff && (
+                <div
+                  className="flex items-center flex-wrap gap-x-2.5 gap-y-0.5 pt-1 mt-0.5 border-t text-[10px]"
+                  style={{ borderColor: "var(--border-subtle)" }}
+                >
+                  <span className="font-semibold" style={{ color: "#0ea5e9" }}>
+                    {t("perf.ram.summaryStarted", {
+                      count: ramRangeDiff.startedCount,
+                    })}
+                    {ramRangeDiff.startedTotalBytes > 0
+                      ? ` (+${formatBytes(ramRangeDiff.startedTotalBytes)})`
+                      : ""}
+                  </span>
+                  <span className="font-semibold" style={{ color: "#10b981" }}>
+                    {t("perf.ram.summaryExited", {
+                      count: ramRangeDiff.exitedCount,
+                    })}
+                    {ramRangeDiff.exitedTotalBytes > 0
+                      ? ` (-${formatBytes(ramRangeDiff.exitedTotalBytes)})`
+                      : ""}
+                  </span>
+                  <span
+                    className="font-medium"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    {t("perf.ram.summaryChanged", {
+                      count: ramDiffChangedCount,
+                    })}
+                  </span>
+                  {ramRangeDiff.transientCount > 0 && (
+                    <span className="font-semibold" style={{ color: "#f59e0b" }}>
+                      {t("perf.ram.summaryTransient", {
+                        count: ramRangeDiff.transientCount,
+                      })}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Extra RAM Commit & Pool details when RAM tab is selected (Live / single point) */}
           {metric === "ram" &&
+            !isRamRangeDiffMode &&
             ((snapshot.memory.commitTotalBytes ?? 0) > 0 ||
               (snapshot.memory.pagedPoolBytes ?? 0) > 0 ||
               (snapshot.memory.nonPagedPoolBytes ?? 0) > 0) && (
@@ -1641,6 +1928,282 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
 
           {/* Metric-Specific Top Processes List — Flex-1 scrollable inside height-locked card */}
           <div ref={processListBoxRef} className="flex-1 min-h-0 flex flex-col gap-1.5">
+            {isRamRangeDiffMode ? (
+              <>
+                <div className="shrink-0 flex flex-col gap-1.5">
+                  <div className="h-5 flex items-center justify-between gap-2">
+                    <div
+                      className="text-[10px] font-semibold uppercase tracking-wider truncate whitespace-nowrap"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      {t("perf.ram.diffListTitle")}
+                    </div>
+                    <span
+                      className="text-[10px] tabular-nums shrink-0 whitespace-nowrap"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      {ramRangeDiff
+                        ? `${filteredRamChanges.length} / ${ramRangeDiff.changes.length}`
+                        : ""}
+                    </span>
+                  </div>
+
+                  {/* Lifecycle filter pills */}
+                  {ramRangeDiff && (
+                    <div className="flex items-center flex-wrap gap-1 text-[10px] tabular-nums">
+                      {(
+                        [
+                          {
+                            id: "all" as const,
+                            label: t("perf.ram.filter.all", {
+                              count: ramRangeDiff.changes.length,
+                            }),
+                            color: "var(--accent-ram)",
+                            show: true,
+                          },
+                          {
+                            id: "started" as const,
+                            label: t("perf.ram.filter.started", {
+                              count: ramRangeDiff.startedCount,
+                            }),
+                            color: "#0ea5e9",
+                            show: true,
+                          },
+                          {
+                            id: "exited" as const,
+                            label: t("perf.ram.filter.exited", {
+                              count: ramRangeDiff.exitedCount,
+                            }),
+                            color: "#ef4444",
+                            show: true,
+                          },
+                          {
+                            id: "changed" as const,
+                            label: t("perf.ram.filter.changed", {
+                              count: ramDiffChangedCount,
+                            }),
+                            color: "var(--accent-ram)",
+                            show: true,
+                          },
+                          {
+                            id: "transient" as const,
+                            label: t("perf.ram.filter.transient", {
+                              count: ramRangeDiff.transientCount,
+                            }),
+                            color: "#f59e0b",
+                            show: ramRangeDiff.transientCount > 0,
+                          },
+                        ] as const
+                      )
+                        .filter((tab) => tab.show)
+                        .map((tab) => {
+                          const active = ramDiffFilter === tab.id;
+                          return (
+                            <button
+                              key={tab.id}
+                              type="button"
+                              onClick={() => setRamDiffFilter(tab.id)}
+                              className="px-2 py-0.5 rounded-md border font-semibold cursor-pointer transition-colors whitespace-nowrap"
+                              style={{
+                                backgroundColor: active
+                                  ? `color-mix(in srgb, ${tab.color} 16%, transparent)`
+                                  : "var(--bg-subtle)",
+                                borderColor: active
+                                  ? `color-mix(in srgb, ${tab.color} 45%, transparent)`
+                                  : "var(--border-subtle)",
+                                color: active ? tab.color : "var(--text-secondary)",
+                              }}
+                            >
+                              {tab.label}
+                            </button>
+                          );
+                        })}
+                    </div>
+                  )}
+                </div>
+
+                {filteredRamChanges.length === 0 ? (
+                  <div
+                    className="flex-1 min-h-0 p-4 rounded-xl border flex flex-col items-center justify-center gap-2 text-center text-xs"
+                    style={{
+                      backgroundColor: "var(--bg-subtle)",
+                      borderColor: "var(--border-subtle)",
+                      color: "var(--text-muted)",
+                    }}
+                  >
+                    {ramRangeDiff && ramRangeDiff.changes.length > 0
+                      ? t("perf.ram.diffFilterEmpty")
+                      : t("perf.ram.diffEmpty")}
+                  </div>
+                ) : (
+                  <div className="flex-1 min-h-0 overflow-y-auto stable-scroll pr-0.5 flex flex-col gap-1.5">
+                    {filteredRamChanges.map((item) => {
+                      const cat = getCategoryMeta(item.category);
+                      const isStarted = item.status === "started";
+                      const isExited = item.status === "exited";
+                      const isTransient = item.status === "transient";
+                      const isUnchangedSpike = item.status === "unchanged";
+
+                      const badge = isStarted
+                        ? {
+                            text: t("perf.ram.status.started"),
+                            bg: "rgba(14, 165, 233, 0.14)",
+                            color: "#0ea5e9",
+                          }
+                        : isExited
+                          ? {
+                              text: t("perf.ram.status.exited"),
+                              bg: "rgba(239, 68, 68, 0.13)",
+                              color: "#ef4444",
+                            }
+                          : isTransient
+                            ? {
+                                text: t("perf.ram.status.transient"),
+                                bg: "rgba(245, 158, 11, 0.15)",
+                                color: "#f59e0b",
+                              }
+                            : null;
+
+                      const primaryVal =
+                        isTransient || isUnchangedSpike
+                          ? `${t("perf.ram.rangePeak")} ${formatBytes(item.peakBytes)}`
+                          : formatSignedBytes(item.deltaBytes);
+
+                      const primaryColor =
+                        isTransient || isUnchangedSpike
+                          ? "#f59e0b"
+                          : item.deltaBytes > 0
+                            ? "var(--accent-danger)"
+                            : item.deltaBytes < 0
+                              ? "#10b981"
+                              : "var(--text-secondary)";
+
+                      const secondaryVal = isStarted
+                        ? `0 → ${formatBytes(item.endBytes)}`
+                        : isExited
+                          ? `${formatBytes(item.startBytes)} → 0`
+                          : isTransient
+                            ? t("perf.ram.transientSpan")
+                            : `${formatBytes(item.startBytes)} → ${formatBytes(item.endBytes)}`;
+
+                      const subMeta = isStarted
+                        ? t("perf.ram.startedAt", {
+                            time: formatTimeShort(item.firstSeenMs, language),
+                          })
+                        : isExited
+                          ? t("perf.ram.exitedAt", {
+                              time: formatTimeShort(item.lastSeenMs, language),
+                            })
+                          : isTransient
+                            ? `${formatTimeShort(item.firstSeenMs, language)}–${formatTimeShort(item.lastSeenMs, language)}`
+                            : item.subtitle;
+
+                      const impact =
+                        isTransient || isUnchangedSpike
+                          ? item.peakBytes
+                          : Math.abs(item.deltaBytes);
+                      const barPct = Math.min(
+                        100,
+                        Math.max(4, (impact / maxRamImpactInList) * 100)
+                      );
+
+                      const blameFallback: BlameProcess = {
+                        pid: item.pid,
+                        name: item.name,
+                        subtitle: item.subtitle,
+                        category: item.category,
+                        cpuPercent: 0,
+                        gpuPercent: 0,
+                        memoryBytes: isExited
+                          ? item.startBytes
+                          : item.endBytes || item.peakBytes,
+                        diskBytesPerSec: 0,
+                        netConnections: 0,
+                        netListeningPorts: 0,
+                      };
+
+                      const rowTooltip = `${item.name} (PID ${item.pid})${item.subtitle ? ` — ${item.subtitle}` : ""}\nStart: ${formatBytes(item.startBytes)} → Ende: ${formatBytes(item.endBytes)} (${formatSignedBytes(item.deltaBytes)})\nPeak: ${formatBytes(item.peakBytes)} · Min: ${formatBytes(item.minBytes)}`;
+
+                      return (
+                        <button
+                          key={`${item.pid}-${item.status}-${item.firstSeenMs}`}
+                          onClick={() => onInspectPid(item.pid, blameFallback)}
+                          title={rowTooltip}
+                          className="h-[58px] shrink-0 flex flex-col justify-between px-2.5 py-2 rounded-xl border text-left hover:bg-[var(--bg-surface-hover)] cursor-pointer transition-colors"
+                          style={{
+                            backgroundColor: "var(--bg-subtle)",
+                            borderColor: "var(--border-subtle)",
+                          }}
+                        >
+                          <div className="flex items-center justify-between gap-2 w-full min-w-0">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className="w-2 h-2 rounded-full shrink-0"
+                                style={{ backgroundColor: cat.color }}
+                              />
+                              <div className="min-w-0 leading-tight">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span className="text-xs font-semibold truncate">
+                                    {item.name}
+                                  </span>
+                                  {badge && (
+                                    <span
+                                      className="text-[9px] px-1.5 py-0.5 rounded font-semibold shrink-0 leading-none"
+                                      style={{
+                                        backgroundColor: badge.bg,
+                                        color: badge.color,
+                                      }}
+                                    >
+                                      {badge.text}
+                                    </span>
+                                  )}
+                                </div>
+                                <div
+                                  className="text-[10px] truncate mt-0.5 tabular-nums"
+                                  style={{ color: "var(--text-muted)" }}
+                                >
+                                  PID {item.pid}
+                                  {subMeta ? ` • ${subMeta}` : ""}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="h-[30px] flex flex-col justify-center items-end shrink-0 tabular-nums leading-tight">
+                              <div
+                                className="text-xs font-bold whitespace-nowrap"
+                                style={{ color: primaryColor }}
+                              >
+                                {primaryVal}
+                              </div>
+                              <div
+                                className="text-[10px] whitespace-nowrap mt-0.5"
+                                style={{ color: "var(--text-muted)" }}
+                              >
+                                {secondaryVal}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div
+                            className="h-1 w-full rounded-full overflow-hidden shrink-0"
+                            style={{ backgroundColor: "var(--bg-surface-solid)" }}
+                          >
+                            <div
+                              className="h-full w-full rounded-full origin-left transition-transform duration-300 ease-out"
+                              style={{
+                                transform: `scaleX(${Math.min(1, Math.max(0.02, barPct / 100))})`,
+                                backgroundColor: primaryColor,
+                              }}
+                            />
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
             <div className="h-5 shrink-0 flex items-center justify-between gap-2">
               <div
                 className="text-[10px] font-semibold uppercase tracking-wider truncate whitespace-nowrap"
@@ -1878,6 +2441,8 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
                     : `${analytics.avgUnaccounted.toFixed(1)}%`}
                 </span>
               </div>
+            )}
+              </>
             )}
           </div>
         </div>

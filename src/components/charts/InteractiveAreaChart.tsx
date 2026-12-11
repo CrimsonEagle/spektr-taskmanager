@@ -15,6 +15,9 @@ interface InteractiveAreaChartProps {
   selectedRange: TimeRange | null;
   onSelectRange: (range: TimeRange | null) => void;
   onHoverPoint?: (point: HistoryPoint | null) => void;
+  secondaryYTickFormatter?: (tickVal: number) => string;
+  formatPointValue?: (point: HistoryPoint, val: number) => string;
+  formatRangeSub?: (start: HistoryPoint, end: HistoryPoint, spanSec: number) => string;
 }
 
 const MAX_RENDER_POINTS = 300;
@@ -108,6 +111,9 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
       selectedRange,
       onSelectRange,
       onHoverPoint,
+      secondaryYTickFormatter,
+      formatPointValue,
+      formatRangeSub,
     }) => {
       const { t, language } = useI18n();
       const uid = useId().replace(/:/g, "");
@@ -133,7 +139,7 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
       const width = chartWidth;
       const effectiveHeight = fillHeight ? chartHeight : height;
       const padLeft = 44;
-      const padRight = 14;
+      const padRight = secondaryYTickFormatter ? 56 : 14;
       const padTop = 16;
       const padBottom = 26;
       const plotW = Math.max(100, width - padLeft - padRight);
@@ -257,7 +263,7 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
           const idx = Math.round(ratio * (entries.length - 1));
           return Math.max(0, Math.min(entries.length - 1, idx));
         },
-        [entries.length, plotW, width]
+        [entries.length, plotW, width, padRight]
       );
 
       entriesRef.current = entries;
@@ -410,14 +416,18 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
             );
             return {
               text: `${formatTimeShort(p1.timestampMs, language)} – ${formatTimeShort(p2.timestampMs, language)}`,
-              sub: t("chart.rangeSuffix", { sec: spanSec }),
+              sub: formatRangeSub
+                ? formatRangeSub(p1, p2, spanSec)
+                : t("chart.rangeSuffix", { sec: spanSec }),
               badge: t("chart.dragBadge"),
             };
           }
         }
         if (hoverPoint && hoverCoord) {
           return {
-            text: `${hoverCoord.val.toFixed(1)} ${unit}`,
+            text: formatPointValue
+              ? formatPointValue(hoverPoint, hoverCoord.val)
+              : `${hoverCoord.val.toFixed(1)} ${unit}`,
             sub: t("chart.atTime", {
               time: formatTimeShort(hoverPoint.timestampMs, language),
             }),
@@ -435,7 +445,9 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
             if (selectionBand.startIdx === selectionBand.endIdx) {
               const val = coords[selectionBand.startIdx]?.val ?? 0;
               return {
-                text: `${val.toFixed(1)} ${unit}`,
+                text: formatPointValue
+                  ? formatPointValue(p1, val)
+                  : `${val.toFixed(1)} ${unit}`,
                 sub: t("chart.atTime", {
                   time: formatTimeShort(p1.timestampMs, language),
                 }),
@@ -444,13 +456,26 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
             }
             return {
               text: `${formatTimeShort(p1.timestampMs, language)} – ${formatTimeShort(p2.timestampMs, language)}`,
-              sub: `${spanSec}s`,
+              sub: formatRangeSub
+                ? formatRangeSub(p1, p2, spanSec)
+                : `${spanSec}s`,
               badge: t("chart.rangeBadge"),
             };
           }
         }
         return null;
-      }, [selectionBand, hoverPoint, hoverCoord, entries, coords, unit, t, language]);
+      }, [
+        selectionBand,
+        hoverPoint,
+        hoverCoord,
+        entries,
+        coords,
+        unit,
+        t,
+        language,
+        formatPointValue,
+        formatRangeSub,
+      ]);
 
       return (
         <div
@@ -491,7 +516,8 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
             {/* Horizontal grid lines */}
             {yTicks.map((t) => {
               const y = padTop + plotH - t * plotH;
-              const labelVal = Math.round(computedMax * t);
+              const rawTickVal = computedMax * t;
+              const labelVal = Math.round(rawTickVal);
               return (
                 <g key={t}>
                   <line
@@ -514,6 +540,18 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
                     {labelVal}
                     {unit === "%" ? "%" : ""}
                   </text>
+                  {secondaryYTickFormatter && (
+                    <text
+                      x={width - padRight + 8}
+                      y={y + 3.5}
+                      textAnchor="start"
+                      fontSize="10"
+                      fill="var(--text-muted)"
+                      className="tabular-nums"
+                    >
+                      {secondaryYTickFormatter(rawTickVal)}
+                    </text>
+                  )}
                 </g>
               );
             })}
@@ -690,8 +728,9 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: -2, scale: 0.97 }}
               transition={{ duration: 0.12, ease: "easeOut" }}
-              className="pointer-events-none absolute top-2 right-3 px-2.5 py-1 rounded-lg text-xs font-medium tabular-nums flex items-center gap-2 border whitespace-nowrap"
+              className="pointer-events-none absolute top-2 px-2.5 py-1 rounded-lg text-xs font-medium tabular-nums flex items-center gap-2 border whitespace-nowrap"
               style={{
+                right: secondaryYTickFormatter ? `${padRight + 8}px` : "12px",
                 backgroundColor: "var(--bg-drawer)",
                 borderColor: "var(--border-strong)",
                 boxShadow: "var(--shadow-card)",

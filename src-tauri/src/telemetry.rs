@@ -834,6 +834,7 @@ impl TelemetryEngine {
             timestamp_ms,
             cpu_percent: (total_cpu * 10.0).round() / 10.0,
             ram_percent: (ram_percent * 10.0).round() / 10.0,
+            ram_used_bytes: used_mem,
             gpu_percent: (gpu_pct * 10.0).round() / 10.0,
             disk_mb_per_sec: (disk_mb * 10.0).round() / 10.0,
             disk_active_percent: (disk_active * 10.0).round() / 10.0,

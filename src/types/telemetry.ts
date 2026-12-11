@@ -169,6 +169,7 @@ export interface HistoryPoint {
   timestampMs: number;
   cpuPercent: number;
   ramPercent: number;
+  ramUsedBytes?: number;
   gpuPercent: number;
   diskMbPerSec: number;
   diskActivePercent?: number;
@@ -185,6 +186,54 @@ export interface HistoryPoint {
   topGpu: BlameProcess[];
   topDisk: BlameProcess[];
   topNet: BlameProcess[];
+}
+
+export type RamProcessChangeStatus =
+  | "started"
+  | "exited"
+  | "grew"
+  | "shrank"
+  | "transient"
+  | "unchanged";
+
+export interface RamProcessChange {
+  pid: number;
+  name: string;
+  subtitle: string;
+  category: ProcessCategory;
+  status: RamProcessChangeStatus;
+  startBytes: number;
+  endBytes: number;
+  deltaBytes: number;
+  peakBytes: number;
+  minBytes: number;
+  firstSeenMs: number;
+  lastSeenMs: number;
+  samples: number;
+}
+
+export interface RamRangeDiff {
+  startMs: number;
+  endMs: number;
+  sampleCount: number;
+  startUsedBytes: number;
+  endUsedBytes: number;
+  deltaUsedBytes: number;
+  peakUsedBytes: number;
+  minUsedBytes: number;
+  totalBytes: number;
+  startPercent: number;
+  endPercent: number;
+  startedCount: number;
+  exitedCount: number;
+  transientCount: number;
+  grewCount: number;
+  shrankCount: number;
+  startedTotalBytes: number;
+  exitedTotalBytes: number;
+  grewTotalBytes: number;
+  shrankTotalBytes: number;
+  changes: RamProcessChange[];
 }
 
 export interface TimeRange {
