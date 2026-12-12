@@ -13,6 +13,7 @@ import {
   HardDrives as HardDrive,
   Info,
   Lightning as Zap,
+  Lock,
   Memory as MemoryStick,
   Shield,
   Thermometer,
@@ -53,6 +54,7 @@ interface PerformanceViewProps {
   onMetricChange?: (metric: PerformanceMetric) => void;
   initialSpikeTimestamp?: number | null;
   onClearInitialSpike?: () => void;
+  chartFreezeOnHover?: boolean;
   onInspectPid: (pid: number, fallback?: BlameProcess) => void;
   onRestartAsAdmin?: () => void;
   onActionFeedback?: (res: ActionResult) => void;
@@ -220,6 +222,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
   onMetricChange,
   initialSpikeTimestamp,
   onClearInitialSpike,
+  chartFreezeOnHover = true,
   onInspectPid,
   onRestartAsAdmin,
   onActionFeedback,
@@ -249,6 +252,8 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
   ]);
   const [selectedRange, setSelectedRange] = useState<TimeRange | null>(null);
   const [hoverPoint, setHoverPoint] = useState<HistoryPoint | null>(null);
+  const [isChartInteracting, setIsChartInteracting] = useState(false);
+  const [frozenHistory, setFrozenHistory] = useState<HistoryPoint[] | null>(null);
   const [ramRangeDiff, setRamRangeDiff] = useState<RamRangeDiff | null>(null);
   const [ramDiffFilter, setRamDiffFilter] = useState<RamDiffFilter>("all");
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
@@ -306,6 +311,35 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
     }
     return history.slice(startIdx);
   }, [history, windowSec]);
+
+  const slicedHistoryRef = useRef<HistoryPoint[]>(slicedHistory);
+  slicedHistoryRef.current = slicedHistory;
+
+  const handleChartInteractionChange = useCallback(
+    (active: boolean) => {
+      setIsChartInteracting(active);
+      if (active && chartFreezeOnHover) {
+        setFrozenHistory((prev) => prev ?? slicedHistoryRef.current);
+      } else {
+        setFrozenHistory(null);
+      }
+    },
+    [chartFreezeOnHover]
+  );
+
+  useEffect(() => {
+    if (!chartFreezeOnHover) {
+      setFrozenHistory(null);
+    }
+  }, [chartFreezeOnHover]);
+
+  useEffect(() => {
+    setFrozenHistory(null);
+  }, [windowSec]);
+
+  const isChartFrozen =
+    chartFreezeOnHover && isChartInteracting && frozenHistory !== null;
+  const chartHistory = isChartFrozen ? frozenHistory : slicedHistory;
 
   // Jump from Overview spike alert -> select a smart ±2.5s window around that spike
   useEffect(() => {
@@ -411,16 +445,22 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
 
   const activePoints = useMemo<HistoryPoint[]>(() => {
     if (selectedRange) {
-      const inRange = slicedHistory.filter(
+      const inChart = chartHistory.filter(
         (pt) =>
           pt.timestampMs >= selectedRange.startMs &&
           pt.timestampMs <= selectedRange.endMs
       );
-      if (inRange.length > 0) return inRange;
+      if (inChart.length > 0) return inChart;
+      const inFull = history.filter(
+        (pt) =>
+          pt.timestampMs >= selectedRange.startMs &&
+          pt.timestampMs <= selectedRange.endMs
+      );
+      if (inFull.length > 0) return inFull;
     }
     if (hoverPoint) return [hoverPoint];
     return [snapshot.latestPoint];
-  }, [selectedRange, slicedHistory, hoverPoint, snapshot.latestPoint]);
+  }, [selectedRange, chartHistory, history, hoverPoint, snapshot.latestPoint]);
 
   const isRangeMode = activePoints.length > 1;
   const isPinned = selectedRange !== null;
@@ -532,8 +572,15 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
       let sumGpuDecode = 0;
       let sumDisk = 0;
       let maxDisk = 0;
+      let sumDiskActive = 0;
+      let maxDiskActive = 0;
+      let sumDiskResp = 0;
+      let sumDiskRead = 0;
+      let sumDiskWrite = 0;
       let sumNet = 0;
       let maxNet = 0;
+      let sumNetRx = 0;
+      let sumNetTx = 0;
       let sumUnacc = 0;
       let maxUnacc = 0;
 
@@ -556,8 +603,16 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
         sumGpuDecode += p.gpuEngineDecode ?? 0;
         sumDisk += p.diskMbPerSec;
         if (p.diskMbPerSec > maxDisk) maxDisk = p.diskMbPerSec;
+        const dAct = p.diskActivePercent ?? 0;
+        sumDiskActive += dAct;
+        if (dAct > maxDiskActive) maxDiskActive = dAct;
+        sumDiskResp += p.diskAvgResponseMs ?? 0;
+        sumDiskRead += p.diskReadBytesPerSec ?? 0;
+        sumDiskWrite += p.diskWriteBytesPerSec ?? 0;
         sumNet += p.netKbPerSec;
         if (p.netKbPerSec > maxNet) maxNet = p.netKbPerSec;
+        sumNetRx += p.netRxBytesPerSec ?? 0;
+        sumNetTx += p.netTxBytesPerSec ?? 0;
         const unacc = p.unaccountedCpuPercent ?? 0;
         sumUnacc += unacc;
         if (unacc > maxUnacc) maxUnacc = unacc;
@@ -736,8 +791,15 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
         avgGpuDecode: sumGpuDecode / n,
         avgDisk: sumDisk / n,
         maxDisk,
+        avgDiskActive: sumDiskActive / n,
+        maxDiskActive,
+        avgDiskResp: sumDiskResp / n,
+        avgDiskReadBytes: sumDiskRead / n,
+        avgDiskWriteBytes: sumDiskWrite / n,
         avgNet: sumNet / n,
         maxNet,
+        avgNetRxBytes: sumNetRx / n,
+        avgNetTxBytes: sumNetTx / n,
         avgUnaccounted: sumUnacc / n,
         maxUnaccounted: maxUnacc,
         topProcesses: aggregated.slice(0, 5),
@@ -1382,7 +1444,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
 
           <div className="flex-1 min-h-0 w-full">
             <InteractiveAreaChart
-              data={slicedHistory}
+              data={chartHistory}
               valueSelector={metricConfig.selector}
               color={metricConfig.color}
               unit={metricConfig.unit}
@@ -1392,6 +1454,8 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
               selectedRange={selectedRange}
               onSelectRange={setSelectedRange}
               onHoverPoint={setHoverPoint}
+              isFrozen={isChartFrozen}
+              onInteractionActiveChange={handleChartInteractionChange}
               secondaryYTickFormatter={ramSecondaryYTickFormatter}
               formatPointValue={ramFormatPointValue}
               formatRangeSub={ramFormatRangeSub}
@@ -1477,9 +1541,17 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
                 <X className="w-3.5 h-3.5" />
                 {t("perf.status.clearSelection")}
               </button>
+            ) : isChartFrozen ? (
+              <span
+                className="flex items-center gap-1 text-[11px] font-semibold tabular-nums shrink-0 whitespace-nowrap"
+                style={{ color: metricConfig.color }}
+              >
+                <Lock className="w-3 h-3 shrink-0" />
+                {t("chart.hoverPauseBadge")}
+              </span>
             ) : (
               <span className="text-[11px] tabular-nums shrink-0 whitespace-nowrap opacity-75">
-                {slicedHistory.length} Samples
+                {chartHistory.length} Samples
               </span>
             )}
           </div>
@@ -1849,7 +1921,7 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
               </div>
             )}
 
-          {/* Extra Disk / Net range stats when Disk or Net tab is selected */}
+          {/* Extra Disk / Net stats when Disk or Net tab is selected */}
           {metric === "disk" && (
             <div
               className="shrink-0 px-3 py-2 rounded-lg border text-[11px] flex flex-col gap-1 tabular-nums"
@@ -1866,8 +1938,11 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
                   className="font-bold shrink-0 whitespace-nowrap"
                   style={{ color: metricConfig.color }}
                 >
-                  {(snapshot.disk.activePercent ?? 0).toFixed(0)}% ·{" "}
-                  {(snapshot.disk.avgResponseMs ?? 0).toFixed(1)} ms
+                  {isLiveMode
+                    ? `${(snapshot.disk.activePercent ?? 0).toFixed(0)}% · ${(snapshot.disk.avgResponseMs ?? 0).toFixed(1)} ms`
+                    : isRangeMode
+                      ? `${analytics.avgDiskActive.toFixed(0)}% / ${analytics.maxDiskActive.toFixed(0)}% · ${analytics.avgDiskResp.toFixed(1)} ms`
+                      : `${analytics.avgDiskActive.toFixed(0)}% · ${analytics.avgDiskResp.toFixed(1)} ms`}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
@@ -1879,7 +1954,9 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
                 <span className="font-semibold shrink-0 whitespace-nowrap">
                   {isRangeMode
                     ? `${analytics.avgDisk.toFixed(1)} / ${analytics.maxDisk.toFixed(1)} MB/s`
-                    : `${formatSpeed(snapshot.disk.readBytesPerSec)} / ${formatSpeed(snapshot.disk.writeBytesPerSec)}`}
+                    : isLiveMode
+                      ? `${formatSpeed(snapshot.disk.readBytesPerSec)} / ${formatSpeed(snapshot.disk.writeBytesPerSec)}`
+                      : `${formatSpeed(analytics.avgDiskReadBytes)} / ${formatSpeed(analytics.avgDiskWriteBytes)}`}
                 </span>
               </div>
             </div>
@@ -1905,10 +1982,12 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
                 >
                   {isRangeMode
                     ? `${formatSpeed(analytics.avgNet * 1024)} / ${formatSpeed(analytics.maxNet * 1024)}`
-                    : formatSpeed(
-                        snapshot.network.rxBytesPerSec +
-                          snapshot.network.txBytesPerSec
-                      )}
+                    : isLiveMode
+                      ? formatSpeed(
+                          snapshot.network.rxBytesPerSec +
+                            snapshot.network.txBytesPerSec
+                        )
+                      : formatSpeed(analytics.avgNet * 1024)}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
@@ -1919,8 +1998,9 @@ export const PerformanceView: React.FC<PerformanceViewProps> = React.memo(({
                   Download / Upload
                 </span>
                 <span className="font-semibold shrink-0 whitespace-nowrap">
-                  ↓ {formatSpeed(snapshot.network.rxBytesPerSec)} · ↑{" "}
-                  {formatSpeed(snapshot.network.txBytesPerSec)}
+                  {isLiveMode
+                    ? `↓ ${formatSpeed(snapshot.network.rxBytesPerSec)} · ↑ ${formatSpeed(snapshot.network.txBytesPerSec)}`
+                    : `↓ ${formatSpeed(analytics.avgNetRxBytes)} · ↑ ${formatSpeed(analytics.avgNetTxBytes)}`}
                 </span>
               </div>
             </div>

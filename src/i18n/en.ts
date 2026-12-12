@@ -149,6 +149,8 @@ export const en = {
   "settings.tray.releaseWebViewOnMinimizeAria": "Release WebView2 processes when minimized to taskbar",
   "settings.trayChart.title": "Live CPU Chart in Tray Icon",
   "settings.trayChart.desc": "Renders live CPU utilization dynamically inside the taskbar tray icon",
+  "settings.chartFreezeHover.title": "Freeze charts on hover",
+  "settings.chartFreezeHover.desc": "Pauses live scrolling of charts while hovering over them (recording continues in the background)",
   "settings.theme.title": "Appearance",
   "settings.theme.desc": "Color scheme of the user interface",
   "settings.theme.system": "System",
@@ -470,6 +472,7 @@ export const en = {
   "chart.atTime": "at {time}",
   "chart.pinnedBadge": "Pinned",
   "chart.rangeBadge": "Range",
+  "chart.hoverPauseBadge": "Hover Freeze",
 
   // Network View
   "network.received": "Received: {val}",

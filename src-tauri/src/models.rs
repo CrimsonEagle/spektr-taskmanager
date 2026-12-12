@@ -227,7 +227,17 @@ pub struct HistoryPoint {
     pub disk_mb_per_sec: f32,
     #[serde(default)]
     pub disk_active_percent: f32,
+    #[serde(default)]
+    pub disk_read_bytes_per_sec: u64,
+    #[serde(default)]
+    pub disk_write_bytes_per_sec: u64,
+    #[serde(default)]
+    pub disk_avg_response_ms: f32,
     pub net_kb_per_sec: f32,
+    #[serde(default)]
+    pub net_rx_bytes_per_sec: u64,
+    #[serde(default)]
+    pub net_tx_bytes_per_sec: u64,
     #[serde(default)]
     pub gpu_engine_3d: f32,
     #[serde(default)]

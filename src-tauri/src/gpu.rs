@@ -417,7 +417,6 @@ pub struct GpuCollector {
     primary_luid_tag: Option<String>,
     reg_driver_version: Option<String>,
     reg_driver_date: Option<String>,
-    tick_counter: u64,
     cached: GpuMetrics,
     cached_per_pid: HashMap<u32, f32>,
     #[cfg(windows)]
@@ -495,7 +494,6 @@ impl GpuCollector {
             primary_luid_tag,
             reg_driver_version,
             reg_driver_date,
-            tick_counter: 0,
             cached: initial,
             cached_per_pid: HashMap::new(),
             #[cfg(windows)]
@@ -510,12 +508,12 @@ impl GpuCollector {
     }
 
     pub fn refresh(&mut self) -> (GpuMetrics, HashMap<u32, f32>) {
-        self.tick_counter += 1;
-
         #[cfg(windows)]
         let has_nvml = self.nvml.is_some();
         #[cfg(not(windows))]
         let has_nvml = false;
+
+        let mut pdh_had_usage = false;
 
         // Collect fast persistent PDH per-process GPU engine usage, engine breakdown & adapter memory
         #[cfg(windows)]
@@ -528,12 +526,15 @@ impl GpuCollector {
                 self.cached.engine_copy_percent = sample.engine_copy;
                 self.cached.engine_video_encode_percent = sample.engine_video_encode;
                 self.cached.engine_video_decode_percent = sample.engine_video_decode;
+                // Keep overall GPU % sourced from the exact same PDH sample as per-PID & engine
+                // series so the chart curve and top-GPU process list are always tick-aligned.
+                self.cached.usage_percent = Some(sample.overall_percent);
+                pdh_had_usage = true;
 
                 if let Some(shared) = sample.shared_used_bytes {
                     self.cached.shared_used_bytes = shared;
                 }
                 if !has_nvml {
-                    self.cached.usage_percent = Some(sample.overall_percent);
                     if let Some(ded) = sample.dedicated_used_bytes {
                         self.cached.vram_used_bytes = ded;
                     }
@@ -541,52 +542,53 @@ impl GpuCollector {
             }
         }
 
-        // Poll NVML directly in-process every 2 ticks for VRAM, Temp, Power, Clocks, Fan & Utilization
-        if self.tick_counter == 1 || self.tick_counter.is_multiple_of(2) {
-            #[cfg(windows)]
-            if let Some(ref client) = self.nvml {
-                if let Some(sample) = client.poll() {
-                    if let Some(name) = sample.name {
-                        self.cached.name = name;
-                    }
-                    self.cached.vendor = "NVIDIA".to_string();
+        // Poll NVML directly in-process on every tick for fresh VRAM, Temp, Power, Clocks, Fan
+        // (and fallback utilization when PDH is unavailable) — avoids 1-tick stale alternation.
+        #[cfg(windows)]
+        if let Some(ref client) = self.nvml {
+            if let Some(sample) = client.poll() {
+                if let Some(name) = sample.name {
+                    self.cached.name = name;
+                }
+                self.cached.vendor = "NVIDIA".to_string();
+                if !pdh_had_usage {
                     if let Some(u) = sample.usage_percent {
                         self.cached.usage_percent = Some(u);
                     }
-                    self.cached.vram_used_bytes = sample.vram_used_bytes;
-                    if sample.vram_total_bytes > 0 {
-                        self.cached.vram_total_bytes = sample.vram_total_bytes;
-                    }
-                    self.cached.temperature_c = sample.temperature_c;
-                    self.cached.power_watts = sample.power_watts;
-                    self.cached.power_limit_watts = sample.power_limit_watts;
-                    self.cached.clock_mhz = sample.clock_mhz;
-                    self.cached.memory_clock_mhz = sample.memory_clock_mhz;
-                    self.cached.fan_speed_percent = sample.fan_speed_percent;
-                    if sample.pci_location.is_some() {
-                        self.cached.pci_location = sample.pci_location;
-                    }
-                    // Prefer Windows WDDM registry version (e.g. 32.0.15.9186), fall back to NVML version
-                    if self.reg_driver_version.is_none() && sample.driver_version.is_some() {
-                        self.cached.driver_version = sample.driver_version;
-                    }
-                    self.cached.available = true;
                 }
-            }
-
-            if self.cached.name.is_empty() && !self.dxgi_name.is_empty() {
-                self.cached.name = self.dxgi_name.clone();
-                self.cached.vendor = self.dxgi_vendor.clone();
-                self.cached.vram_total_bytes = self.dxgi_vram_total;
-                self.cached.shared_total_bytes = self.dxgi_shared_total;
+                self.cached.vram_used_bytes = sample.vram_used_bytes;
+                if sample.vram_total_bytes > 0 {
+                    self.cached.vram_total_bytes = sample.vram_total_bytes;
+                }
+                self.cached.temperature_c = sample.temperature_c;
+                self.cached.power_watts = sample.power_watts;
+                self.cached.power_limit_watts = sample.power_limit_watts;
+                self.cached.clock_mhz = sample.clock_mhz;
+                self.cached.memory_clock_mhz = sample.memory_clock_mhz;
+                self.cached.fan_speed_percent = sample.fan_speed_percent;
+                if sample.pci_location.is_some() {
+                    self.cached.pci_location = sample.pci_location;
+                }
+                // Prefer Windows WDDM registry version (e.g. 32.0.15.9186), fall back to NVML version
+                if self.reg_driver_version.is_none() && sample.driver_version.is_some() {
+                    self.cached.driver_version = sample.driver_version;
+                }
                 self.cached.available = true;
             }
-            if self.cached.driver_version.is_none() {
-                self.cached.driver_version = self.reg_driver_version.clone();
-            }
-            if self.cached.driver_date.is_none() {
-                self.cached.driver_date = self.reg_driver_date.clone();
-            }
+        }
+
+        if self.cached.name.is_empty() && !self.dxgi_name.is_empty() {
+            self.cached.name = self.dxgi_name.clone();
+            self.cached.vendor = self.dxgi_vendor.clone();
+            self.cached.vram_total_bytes = self.dxgi_vram_total;
+            self.cached.shared_total_bytes = self.dxgi_shared_total;
+            self.cached.available = true;
+        }
+        if self.cached.driver_version.is_none() {
+            self.cached.driver_version = self.reg_driver_version.clone();
+        }
+        if self.cached.driver_date.is_none() {
+            self.cached.driver_date = self.reg_driver_date.clone();
         }
 
         (self.cached.clone(), self.cached_per_pid.clone())

@@ -147,6 +147,8 @@ export const de = {
   "settings.tray.releaseWebViewOnMinimizeAria": "WebView2-Prozesse beim Minimieren in die Taskleiste freigeben",
   "settings.trayChart.title": "Live-CPU-Chart im Tray-Icon",
   "settings.trayChart.desc": "Zeigt die aktuelle CPU-Auslastung dynamisch im Taskleisten-Symbol",
+  "settings.chartFreezeHover.title": "Diagramme bei Hover einfrieren",
+  "settings.chartFreezeHover.desc": "Pausiert das Weiterscrollen der Diagramme bei Mauszeiger-Kontakt (Aufzeichnung läuft im Hintergrund weiter)",
   "settings.theme.title": "Design",
   "settings.theme.desc": "Farbschema der Benutzeroberfläche",
   "settings.theme.system": "System",
@@ -468,6 +470,7 @@ export const de = {
   "chart.atTime": "um {time}",
   "chart.pinnedBadge": "Fixiert",
   "chart.rangeBadge": "Bereich",
+  "chart.hoverPauseBadge": "Hover-Pause",
 
   // Network View
   "network.received": "Empfangen: {val}",

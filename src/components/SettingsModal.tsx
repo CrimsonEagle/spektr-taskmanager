@@ -38,6 +38,7 @@ interface SettingsModalProps {
   onSetMinimizeToTrayOnMinimize: (enabled: boolean) => void;
   onSetReleaseWebViewOnMinimize: (enabled: boolean) => void;
   onSetTrayCpuIcon: (enabled: boolean) => void;
+  onSetChartFreezeOnHover: (enabled: boolean) => void;
   onToggleTitleBarMetric: (key: keyof TitleBarMetricsConfig) => void;
   onToggleHudMetric: (key: keyof HudMetricsConfig) => void;
   onActionFeedback?: (res: ActionResult) => void;
@@ -92,6 +93,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(
     onSetMinimizeToTrayOnMinimize,
     onSetReleaseWebViewOnMinimize,
     onSetTrayCpuIcon,
+    onSetChartFreezeOnHover,
     onToggleTitleBarMetric,
     onToggleHudMetric,
     onActionFeedback,
@@ -651,6 +653,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(
                   checked={settings.trayCpuIcon}
                   onChange={() => onSetTrayCpuIcon(!settings.trayCpuIcon)}
                   label={t("settings.trayChart.title")}
+                />
+              </div>
+
+              {/* Freeze Charts on Hover */}
+              <div
+                className="p-3 rounded-xl border flex items-center justify-between gap-3"
+                style={{
+                  backgroundColor: "var(--bg-subtle)",
+                  borderColor: "var(--border-subtle)",
+                }}
+              >
+                <div>
+                  <div className="font-semibold">
+                    {t("settings.chartFreezeHover.title")}
+                  </div>
+                  <div
+                    className="text-[11px]"
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    {t("settings.chartFreezeHover.desc")}
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={settings.chartFreezeOnHover}
+                  onChange={() =>
+                    onSetChartFreezeOnHover(!settings.chartFreezeOnHover)
+                  }
+                  label={t("settings.chartFreezeHover.title")}
                 />
               </div>
 

@@ -113,6 +113,7 @@ export function App() {
     setMinimizeToTrayOnMinimize,
     setReleaseWebViewOnMinimize,
     setTrayCpuIcon,
+    setChartFreezeOnHover,
     toggleTitleBarMetric,
     toggleHudMetric,
   } = useSettings();
@@ -661,6 +662,7 @@ export function App() {
                     onMetricChange={setPerformanceMetric}
                     initialSpikeTimestamp={jumpSpikeTs}
                     onClearInitialSpike={handleClearInitialSpike}
+                    chartFreezeOnHover={settings.chartFreezeOnHover}
                     onInspectPid={handleSelectPid}
                     onRestartAsAdmin={handleRestartAsAdmin}
                     onActionFeedback={handleActionFeedback}
@@ -746,6 +748,7 @@ export function App() {
             onSetMinimizeToTrayOnMinimize={setMinimizeToTrayOnMinimize}
             onSetReleaseWebViewOnMinimize={setReleaseWebViewOnMinimize}
             onSetTrayCpuIcon={setTrayCpuIcon}
+            onSetChartFreezeOnHover={setChartFreezeOnHover}
             onToggleTitleBarMetric={toggleTitleBarMetric}
             onToggleHudMetric={toggleHudMetric}
             onActionFeedback={handleActionFeedback}

@@ -290,6 +290,18 @@ impl TelemetryEngine {
     pub fn collect(&mut self) -> TelemetrySnapshot {
         self.tick_count += 1;
 
+        // Sample NIC counters and immediately trigger an ETW kernel buffer flush so per-process
+        // network counters align with the exact same tick window while CPU/RAM/Disk/GPU collect.
+        self.networks.refresh(true);
+        let now_net = Instant::now();
+        let net_elapsed_secs = now_net
+            .duration_since(self.last_net_refresh)
+            .as_secs_f64()
+            .max(0.05);
+        self.last_net_refresh = now_net;
+        let net_per_proc_available = self.net_etw.is_available();
+        let pending_net_flush = self.net_etw.begin_flush();
+
         self.sys.refresh_cpu_all();
         self.sys.refresh_memory();
         self.sys.refresh_processes_specifics(
@@ -298,13 +310,8 @@ impl TelemetryEngine {
             minimal_process_refresh_kind(),
         );
         let win_snap = self.win_cpu.sample();
-        self.networks.refresh(true);
-        let now_net = Instant::now();
-        let net_elapsed_secs = now_net
-            .duration_since(self.last_net_refresh)
-            .as_secs_f64()
-            .max(0.05);
-        self.last_net_refresh = now_net;
+        // Sample LogicalDisk PDH right next to WinCpu per-PID I/O so both disk views share one window.
+        let disk_snap = self.disk_sensors.sample();
 
         if self.tick_count % 20 == 1 {
             self.disks.refresh(true);
@@ -314,8 +321,6 @@ impl TelemetryEngine {
         }
 
         let (gpu_metrics, gpu_per_pid) = self.gpu.refresh();
-        let net_per_proc_available = self.net_etw.is_available();
-        let net_rates_per_pid = self.net_etw.sample();
 
         let cpus = self.sys.cpus();
         let logical_cores = cpus.len().max(1);
@@ -410,6 +415,9 @@ impl TelemetryEngine {
             paged_pool_bytes,
             non_paged_pool_bytes,
         };
+
+        // Drain flushed ETW per-process network counters now that other collectors have run in parallel
+        let net_rates_per_pid = self.net_etw.finish_sample(pending_net_flush);
 
         // Processes + aggregate disk I/O
         let mut total_disk_read: u64 = 0;
@@ -554,7 +562,6 @@ impl TelemetryEngine {
         }
 
         // Disks (enhanced with Windows PDH Active Time %, Response Time ms, per-drive R/W & NVMe/SATA hardware info)
-        let disk_snap = self.disk_sensors.sample();
         let mut drives = Vec::new();
         for d in self.disks.list() {
             let total = d.total_space();
@@ -838,7 +845,12 @@ impl TelemetryEngine {
             gpu_percent: (gpu_pct * 10.0).round() / 10.0,
             disk_mb_per_sec: (disk_mb * 10.0).round() / 10.0,
             disk_active_percent: (disk_active * 10.0).round() / 10.0,
+            disk_read_bytes_per_sec: disk_metrics.read_bytes_per_sec,
+            disk_write_bytes_per_sec: disk_metrics.write_bytes_per_sec,
+            disk_avg_response_ms: disk_metrics.avg_response_ms,
             net_kb_per_sec: (net_kb * 10.0).round() / 10.0,
+            net_rx_bytes_per_sec: network_metrics.rx_bytes_per_sec,
+            net_tx_bytes_per_sec: network_metrics.tx_bytes_per_sec,
             gpu_engine_3d: gpu_metrics.engine_3d_percent,
             gpu_engine_copy: gpu_metrics.engine_copy_percent,
             gpu_engine_encode: gpu_metrics.engine_video_encode_percent,

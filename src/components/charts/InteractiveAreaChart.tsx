@@ -15,6 +15,8 @@ interface InteractiveAreaChartProps {
   selectedRange: TimeRange | null;
   onSelectRange: (range: TimeRange | null) => void;
   onHoverPoint?: (point: HistoryPoint | null) => void;
+  isFrozen?: boolean;
+  onInteractionActiveChange?: (active: boolean) => void;
   secondaryYTickFormatter?: (tickVal: number) => string;
   formatPointValue?: (point: HistoryPoint, val: number) => string;
   formatRangeSub?: (start: HistoryPoint, end: HistoryPoint, spanSec: number) => string;
@@ -29,11 +31,13 @@ interface DownsampledEntry {
 
 /**
  * Downsamples large time series (> MAX_RENDER_POINTS) using min/max bucket decimation
- * while preserving spike points so peaks and anomalies remain visible.
+ * while preserving spike points and pinned selection endpoints so peaks and active
+ * selections never shift or vanish as live data ticks in.
  */
 function downsampleHistory(
   data: HistoryPoint[],
-  valueSelector: (p: HistoryPoint) => number
+  valueSelector: (p: HistoryPoint) => number,
+  selectedRange: TimeRange | null
 ): DownsampledEntry[] {
   const len = data.length;
   if (len <= MAX_RENDER_POINTS) {
@@ -44,7 +48,7 @@ function downsampleHistory(
     return out;
   }
 
-  // Reserve ~150 buckets with up to 2 points each (min + max, or spike) -> <= 300 pts
+  // Reserve ~150 buckets with min + max (plus rare spike/pinned endpoints) -> ~300 pts
   const bucketCount = Math.floor((MAX_RENDER_POINTS - 2) / 2);
   const bucketSize = (len - 2) / bucketCount;
   const out: DownsampledEntry[] = [];
@@ -61,6 +65,8 @@ function downsampleHistory(
     let minVal = valueSelector(data[start]);
     let maxVal = minVal;
     let spikeIdx = -1;
+    let selStartIdx = -1;
+    let selEndIdx = -1;
 
     for (let i = start; i < end; i++) {
       const pt = data[i];
@@ -76,21 +82,22 @@ function downsampleHistory(
       if (pt.isSpike && spikeIdx === -1) {
         spikeIdx = i;
       }
+      if (selectedRange) {
+        if (pt.timestampMs === selectedRange.startMs) selStartIdx = i;
+        if (pt.timestampMs === selectedRange.endMs) selEndIdx = i;
+      }
     }
 
-    if (spikeIdx !== -1 && spikeIdx !== maxIdx && spikeIdx !== minIdx) {
-      maxIdx = spikeIdx;
-      maxVal = valueSelector(data[spikeIdx]);
-    }
+    const picked: number[] = [minIdx];
+    if (maxIdx !== minIdx) picked.push(maxIdx);
+    if (spikeIdx !== -1 && !picked.includes(spikeIdx)) picked.push(spikeIdx);
+    if (selStartIdx !== -1 && !picked.includes(selStartIdx)) picked.push(selStartIdx);
+    if (selEndIdx !== -1 && !picked.includes(selEndIdx)) picked.push(selEndIdx);
+    picked.sort((a, c) => a - c);
 
-    if (minIdx === maxIdx) {
-      out.push({ point: data[minIdx], val: minVal });
-    } else if (minIdx < maxIdx) {
-      out.push({ point: data[minIdx], val: minVal });
-      out.push({ point: data[maxIdx], val: maxVal });
-    } else {
-      out.push({ point: data[maxIdx], val: maxVal });
-      out.push({ point: data[minIdx], val: minVal });
+    for (let k = 0; k < picked.length; k++) {
+      const idx = picked[k];
+      out.push({ point: data[idx], val: valueSelector(data[idx]) });
     }
   }
 
@@ -111,6 +118,8 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
       selectedRange,
       onSelectRange,
       onHoverPoint,
+      isFrozen = false,
+      onInteractionActiveChange,
       secondaryYTickFormatter,
       formatPointValue,
       formatRangeSub,
@@ -124,15 +133,21 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
       const pendingClientXRef = useRef<number | null>(null);
 
       const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-      const [dragAnchorIdx, setDragAnchorIdx] = useState<number | null>(null);
-      const [dragCurrentIdx, setDragCurrentIdx] = useState<number | null>(null);
-      const dragCurrentIdxRef = useRef<number | null>(null);
-      dragCurrentIdxRef.current = dragCurrentIdx;
+      const [isPointerInside, setIsPointerInside] = useState<boolean>(false);
+      const [dragAnchorTs, setDragAnchorTs] = useState<number | null>(null);
+      const [dragCurrentTs, setDragCurrentTs] = useState<number | null>(null);
+      const dragCurrentTsRef = useRef<number | null>(null);
+      dragCurrentTsRef.current = dragCurrentTs;
+      const hoverClientXRef = useRef<number | null>(null);
       const entriesRef = useRef<DownsampledEntry[]>([]);
       const selectedRangeRef = useRef<TimeRange | null>(selectedRange);
       selectedRangeRef.current = selectedRange;
       const onSelectRangeRef = useRef(onSelectRange);
       onSelectRangeRef.current = onSelectRange;
+      const onHoverPointRef = useRef(onHoverPoint);
+      onHoverPointRef.current = onHoverPoint;
+      const onInteractionActiveChangeRef = useRef(onInteractionActiveChange);
+      onInteractionActiveChangeRef.current = onInteractionActiveChange;
       const [chartWidth, setChartWidth] = useState<number>(920);
       const [chartHeight, setChartHeight] = useState<number>(height);
 
@@ -146,17 +161,17 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
       const plotH = Math.max(60, effectiveHeight - padTop - padBottom);
 
       const updateCachedRect = useCallback(() => {
-        const el = containerRef.current ?? svgRef.current;
+        const el = svgRef.current ?? containerRef.current;
         if (!el) return;
         const rect = el.getBoundingClientRect();
         if (rect.width > 0) {
           cachedRectRef.current = { left: rect.left, width: rect.width };
-          const nextW = Math.max(320, Math.round(rect.width));
-          setChartWidth((prev) => (Math.abs(prev - nextW) >= 2 ? nextW : prev));
+          const nextW = Math.max(200, Math.round(rect.width));
+          setChartWidth((prev) => (Math.abs(prev - nextW) >= 1 ? nextW : prev));
         }
         if (fillHeight && rect.height > 0) {
-          const nextH = Math.max(200, Math.round(rect.height));
-          setChartHeight((prev) => (Math.abs(prev - nextH) >= 2 ? nextH : prev));
+          const nextH = Math.max(100, Math.round(rect.height));
+          setChartHeight((prev) => (Math.abs(prev - nextH) >= 1 ? nextH : prev));
         }
       }, [fillHeight]);
 
@@ -186,7 +201,7 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
         areaPath,
         spikes,
       } = useMemo(() => {
-        const sampled = downsampleHistory(data, valueSelector);
+        const sampled = downsampleHistory(data, valueSelector, selectedRange);
         let maxObserved = 0;
         for (let i = 0; i < sampled.length; i++) {
           const v = sampled[i].val;
@@ -209,6 +224,9 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
         }
 
         const denom = cMax > 0 ? cMax : 1;
+        const firstTs = sampled[0].point.timestampMs;
+        const lastTs = sampled[sampled.length - 1].point.timestampMs;
+        const spanMs = lastTs - firstTs;
         const stepX = sampled.length > 1 ? plotW / (sampled.length - 1) : plotW;
         const pts: { x: number; y: number; val: number }[] = new Array(
           sampled.length
@@ -220,7 +238,12 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
         for (let i = 0; i < sampled.length; i++) {
           const entry = sampled[i];
           const safeVal = Number.isFinite(entry.val) ? entry.val : 0;
-          const x = padLeft + (sampled.length > 1 ? i * stepX : plotW);
+          const x =
+            sampled.length === 1
+              ? padLeft + plotW
+              : spanMs > 0
+                ? padLeft + ((entry.point.timestampMs - firstTs) / spanMs) * plotW
+                : padLeft + i * stepX;
           const norm =
             safeVal <= 0 ? 0 : safeVal >= denom ? 1 : safeVal / denom;
           const y = padTop + plotH - norm * plotH;
@@ -245,11 +268,11 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
           areaPath: area,
           spikes: spikeIndices,
         };
-      }, [data, valueSelector, maxValue, plotW, plotH]);
+      }, [data, valueSelector, selectedRange, maxValue, plotW, plotH]);
 
       const clientXToIndex = useCallback(
         (clientX: number): number | null => {
-          if (entries.length === 0) return null;
+          if (coords.length === 0) return null;
           let rect = cachedRectRef.current;
           if (!rect && svgRef.current) {
             const r = svgRef.current.getBoundingClientRect();
@@ -258,55 +281,84 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
           }
           if (!rect || rect.width <= 0) return null;
           const relX = ((clientX - rect.left) / rect.width) * width;
-          const clamped = Math.max(padLeft, Math.min(width - padRight, relX));
-          const ratio = (clamped - padLeft) / plotW;
-          const idx = Math.round(ratio * (entries.length - 1));
-          return Math.max(0, Math.min(entries.length - 1, idx));
+          const targetX = Math.max(padLeft, Math.min(width - padRight, relX));
+
+          // Binary search for the rendered point whose X is closest to targetX
+          let lo = 0;
+          let hi = coords.length - 1;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (coords[mid].x < targetX) {
+              lo = mid + 1;
+            } else {
+              hi = mid;
+            }
+          }
+          if (lo > 0) {
+            const dPrev = Math.abs(targetX - coords[lo - 1].x);
+            const dCurr = Math.abs(coords[lo].x - targetX);
+            if (dPrev <= dCurr) return lo - 1;
+          }
+          return lo;
         },
-        [entries.length, plotW, width, padRight]
+        [coords, width, padRight]
       );
 
       entriesRef.current = entries;
 
-      // Finish drag cleanly even if mouse is released outside SVG (stable listener — no 60Hz re-binds)
+      // Keep hoverPoint in parent synced when live data shifts beneath a stationary cursor
       useEffect(() => {
-        if (dragAnchorIdx === null) return;
+        if (hoverClientXRef.current === null || entries.length === 0) return;
+        const idx = clientXToIndex(hoverClientXRef.current);
+        if (idx === null) return;
+        setHoverIdx((prev) => (prev === idx ? prev : idx));
+        onHoverPointRef.current?.(entries[idx]?.point ?? null);
+      }, [entries, clientXToIndex]);
+
+      // Finish drag cleanly even if mouse is released outside SVG (timestamp-anchored so live ticks never drift it)
+      useEffect(() => {
+        if (dragAnchorTs === null) return;
         const handleWindowUp = () => {
-          const a = dragAnchorIdx;
-          const b = dragCurrentIdxRef.current ?? dragAnchorIdx;
-          const startIdx = Math.min(a, b);
-          const endIdx = Math.max(a, b);
-          const curEntries = entriesRef.current;
-          const startPt = curEntries[startIdx]?.point;
-          const endPt = curEntries[endIdx]?.point;
+          const a = dragAnchorTs;
+          const b = dragCurrentTsRef.current ?? dragAnchorTs;
+          const startMs = Math.min(a, b);
+          const endMs = Math.max(a, b);
           const curSel = selectedRangeRef.current;
 
-          if (startPt && endPt) {
-            if (
-              startIdx === endIdx &&
-              curSel &&
-              curSel.startMs === startPt.timestampMs &&
-              curSel.endMs === endPt.timestampMs
-            ) {
-              onSelectRangeRef.current(null);
-            } else {
-              onSelectRangeRef.current({
-                startMs: startPt.timestampMs,
-                endMs: endPt.timestampMs,
-              });
-            }
+          if (
+            startMs === endMs &&
+            curSel &&
+            curSel.startMs === startMs &&
+            curSel.endMs === endMs
+          ) {
+            onSelectRangeRef.current(null);
+          } else {
+            onSelectRangeRef.current({ startMs, endMs });
           }
 
-          setDragAnchorIdx(null);
-          setDragCurrentIdx(null);
+          setDragAnchorTs(null);
+          setDragCurrentTs(null);
         };
 
         window.addEventListener("mouseup", handleWindowUp);
         return () => window.removeEventListener("mouseup", handleWindowUp);
-      }, [dragAnchorIdx]);
+      }, [dragAnchorTs]);
+
+      const interactionActive = isPointerInside || dragAnchorTs !== null;
+
+      useEffect(() => {
+        onInteractionActiveChangeRef.current?.(interactionActive);
+      }, [interactionActive]);
+
+      useEffect(() => {
+        return () => {
+          onInteractionActiveChangeRef.current?.(false);
+        };
+      }, []);
 
       const handleMouseEnter = () => {
         updateCachedRect();
+        setIsPointerInside(true);
       };
 
       const handleMouseDown = (e: React.MouseEvent<SVGSVGElement>) => {
@@ -314,11 +366,14 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
         updateCachedRect();
         const idx = clientXToIndex(e.clientX);
         if (idx === null) return;
-        setDragAnchorIdx(idx);
-        setDragCurrentIdx(idx);
+        const ts = entries[idx]?.point.timestampMs;
+        if (ts == null) return;
+        setDragAnchorTs(ts);
+        setDragCurrentTs(ts);
       };
 
       const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
+        hoverClientXRef.current = e.clientX;
         pendingClientXRef.current = e.clientX;
         if (rafIdRef.current !== null) return;
 
@@ -328,10 +383,13 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
           if (cx === null) return;
           const idx = clientXToIndex(cx);
           if (idx === null) return;
+          const pt = entriesRef.current[idx]?.point ?? null;
           setHoverIdx((prev) => (prev === idx ? prev : idx));
-          onHoverPoint?.(entries[idx]?.point ?? null);
-          if (dragAnchorIdx !== null) {
-            setDragCurrentIdx((prev) => (prev === idx ? prev : idx));
+          onHoverPointRef.current?.(pt);
+          if (dragAnchorTs !== null && pt) {
+            setDragCurrentTs((prev) =>
+              prev === pt.timestampMs ? prev : pt.timestampMs
+            );
           }
         });
       };
@@ -341,55 +399,55 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
           window.cancelAnimationFrame(rafIdRef.current);
           rafIdRef.current = null;
         }
+        setIsPointerInside(false);
+        hoverClientXRef.current = null;
         pendingClientXRef.current = null;
         setHoverIdx(null);
-        onHoverPoint?.(null);
+        onHoverPointRef.current?.(null);
       };
 
       // Compute visible selection band coordinates (either active drag or pinned selectedRange)
       const selectionBand = useMemo(() => {
         if (entries.length === 0) return null;
 
-        if (dragAnchorIdx !== null && dragCurrentIdx !== null) {
-          const s = Math.min(dragAnchorIdx, dragCurrentIdx);
-          const e = Math.max(dragAnchorIdx, dragCurrentIdx);
-          const c1 = coords[s];
-          const c2 = coords[e];
-          if (!c1 || !c2) return null;
-          return {
-            startIdx: s,
-            endIdx: e,
-            x1: c1.x,
-            x2: c2.x,
-            isDragging: true,
-          };
-        }
+        const activeRange =
+          dragAnchorTs !== null && dragCurrentTs !== null
+            ? {
+                startMs: Math.min(dragAnchorTs, dragCurrentTs),
+                endMs: Math.max(dragAnchorTs, dragCurrentTs),
+                isDragging: true,
+              }
+            : selectedRange
+              ? {
+                  startMs: selectedRange.startMs,
+                  endMs: selectedRange.endMs,
+                  isDragging: false,
+                }
+              : null;
 
-        if (selectedRange) {
-          let s = -1;
-          let e = -1;
-          for (let i = 0; i < entries.length; i++) {
-            const ts = entries[i].point.timestampMs;
-            if (ts >= selectedRange.startMs && ts <= selectedRange.endMs) {
-              if (s === -1) s = i;
-              e = i;
-            }
+        if (!activeRange) return null;
+
+        let s = -1;
+        let e = -1;
+        for (let i = 0; i < entries.length; i++) {
+          const ts = entries[i].point.timestampMs;
+          if (ts >= activeRange.startMs && ts <= activeRange.endMs) {
+            if (s === -1) s = i;
+            e = i;
           }
-          if (s === -1 || e === -1) return null;
-          const c1 = coords[s];
-          const c2 = coords[e];
-          if (!c1 || !c2) return null;
-          return {
-            startIdx: s,
-            endIdx: e,
-            x1: c1.x,
-            x2: c2.x,
-            isDragging: false,
-          };
         }
-
-        return null;
-      }, [entries, coords, dragAnchorIdx, dragCurrentIdx, selectedRange]);
+        if (s === -1 || e === -1) return null;
+        const c1 = coords[s];
+        const c2 = coords[e];
+        if (!c1 || !c2) return null;
+        return {
+          startIdx: s,
+          endIdx: e,
+          x1: c1.x,
+          x2: c2.x,
+          isDragging: activeRange.isDragging,
+        };
+      }, [entries, coords, dragAnchorTs, dragCurrentTs, selectedRange]);
 
       const hoverCoord = hoverIdx != null ? coords[hoverIdx] : null;
       const hoverPoint = hoverIdx != null ? entries[hoverIdx]?.point ?? null : null;
@@ -431,7 +489,7 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
             sub: t("chart.atTime", {
               time: formatTimeShort(hoverPoint.timestampMs, language),
             }),
-            badge: null as string | null,
+            badge: isFrozen ? t("chart.hoverPauseBadge") : (null as string | null),
           };
         }
         if (selectionBand) {
@@ -468,6 +526,7 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
         selectionBand,
         hoverPoint,
         hoverCoord,
+        isFrozen,
         entries,
         coords,
         unit,
@@ -668,7 +727,7 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
               )}
 
             {/* Hover crosshair */}
-            {hoverCoord && dragAnchorIdx === null && (
+            {hoverCoord && dragAnchorTs === null && (
               <g>
                 <line
                   x1={hoverCoord.x}
@@ -713,7 +772,7 @@ export const InteractiveAreaChart: React.FC<InteractiveAreaChartProps> =
                     fill="var(--text-muted)"
                     className="tabular-nums"
                   >
-                    {formatTimeShort(pt.timestampMs)}
+                    {formatTimeShort(pt.timestampMs, language)}
                   </text>
                 );
               })}

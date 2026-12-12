@@ -26,6 +26,7 @@ export interface AppSettings {
   minimizeToTrayOnMinimize: boolean;
   releaseWebViewOnMinimize: boolean;
   trayCpuIcon: boolean;
+  chartFreezeOnHover: boolean;
   titleBarMetrics: TitleBarMetricsConfig;
   hudMetrics: HudMetricsConfig;
 }
@@ -43,6 +44,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   minimizeToTrayOnMinimize: false,
   releaseWebViewOnMinimize: true,
   trayCpuIcon: true,
+  chartFreezeOnHover: true,
   titleBarMetrics: {
     cpu: true,
     ram: true,
@@ -112,6 +114,10 @@ function loadInitialSettings(): AppSettings {
           typeof parsed.trayCpuIcon === "boolean"
             ? parsed.trayCpuIcon
             : DEFAULT_SETTINGS.trayCpuIcon,
+        chartFreezeOnHover:
+          typeof parsed.chartFreezeOnHover === "boolean"
+            ? parsed.chartFreezeOnHover
+            : DEFAULT_SETTINGS.chartFreezeOnHover,
         titleBarMetrics: mergeBooleanConfig(
           DEFAULT_SETTINGS.titleBarMetrics,
           parsed.titleBarMetrics
@@ -175,6 +181,10 @@ export function useSettings() {
     setSettings((prev) => ({ ...prev, trayCpuIcon }));
   }, []);
 
+  const setChartFreezeOnHover = useCallback((chartFreezeOnHover: boolean) => {
+    setSettings((prev) => ({ ...prev, chartFreezeOnHover }));
+  }, []);
+
   const toggleTitleBarMetric = useCallback(
     (key: keyof TitleBarMetricsConfig) => {
       setSettings((prev) => ({
@@ -205,6 +215,7 @@ export function useSettings() {
     setMinimizeToTrayOnMinimize,
     setReleaseWebViewOnMinimize,
     setTrayCpuIcon,
+    setChartFreezeOnHover,
     toggleTitleBarMetric,
     toggleHudMetric,
   };

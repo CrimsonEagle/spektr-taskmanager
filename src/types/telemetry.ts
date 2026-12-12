@@ -173,7 +173,12 @@ export interface HistoryPoint {
   gpuPercent: number;
   diskMbPerSec: number;
   diskActivePercent?: number;
+  diskReadBytesPerSec?: number;
+  diskWriteBytesPerSec?: number;
+  diskAvgResponseMs?: number;
   netKbPerSec: number;
+  netRxBytesPerSec?: number;
+  netTxBytesPerSec?: number;
   gpuEngine3d?: number;
   gpuEngineCopy?: number;
   gpuEngineEncode?: number;
