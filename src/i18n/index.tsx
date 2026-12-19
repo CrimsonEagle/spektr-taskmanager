@@ -97,6 +97,31 @@ export function localizeStartupScope(
   }
 }
 
+export function localizeFileLockAppType(
+  appType: string,
+  lang: ResolvedLanguage = activeLanguage
+): string {
+  if (lang === "de") return appType;
+  switch (appType) {
+    case "Desktop-App":
+      return "Desktop App";
+    case "Anwendung":
+      return "Application";
+    case "Windows-Dienst":
+      return "Windows Service";
+    case "Windows Explorer":
+      return "Windows Explorer";
+    case "Konsole":
+      return "Console";
+    case "Kritisch":
+      return "Critical";
+    case "Prozess":
+      return "Process";
+    default:
+      return appType;
+  }
+}
+
 export function localizeSignatureStatus(
   status: string,
   lang: ResolvedLanguage = activeLanguage

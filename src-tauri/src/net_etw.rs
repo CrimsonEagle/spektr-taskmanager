@@ -36,7 +36,10 @@ impl NetThroughputCollector {
         None
     }
 
-    pub fn finish_sample(&mut self, _pending: Option<PendingNetFlush>) -> &HashMap<u32, (u64, u64)> {
+    pub fn finish_sample(
+        &mut self,
+        _pending: Option<PendingNetFlush>,
+    ) -> &HashMap<u32, (u64, u64)> {
         &self.empty
     }
 }
@@ -411,18 +414,16 @@ mod win_impl {
             self.available
         }
 
-        fn control_trace(&mut self, control_code: windows::Win32::System::Diagnostics::Etw::EVENT_TRACE_CONTROL) -> Option<u32> {
+        fn control_trace(
+            &mut self,
+            control_code: windows::Win32::System::Diagnostics::Etw::EVENT_TRACE_CONTROL,
+        ) -> Option<u32> {
             self.prop_buf.fill(0);
             unsafe {
                 let props = self.prop_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
                 (*props).Wnode.BufferSize = self.prop_buf_size;
                 (*props).LoggerNameOffset = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() as u32;
-                let err = ControlTraceW(
-                    self.session_handle,
-                    PCWSTR::null(),
-                    props,
-                    control_code,
-                );
+                let err = ControlTraceW(self.session_handle, PCWSTR::null(), props, control_code);
                 if err == ERROR_SUCCESS {
                     Some((*props).BuffersWritten)
                 } else {
