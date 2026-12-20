@@ -1,6 +1,6 @@
 [package]
 name = "spektr-taskmanager"
-version = "0.3.4"
+version = "0.3.5"
 description = "Spektr Taskmanager — Modern Windows Task Manager"
 authors = ["CrimsonEagle"]
 license = "MIT"

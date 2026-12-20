@@ -60,9 +60,9 @@ mod win_impl {
         CloseTrace, ControlTraceW, EnableTraceEx2, OpenTraceW, ProcessTrace, StartTraceW,
         CONTROLTRACE_HANDLE, EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_RECORD,
         EVENT_TRACE_CONTROL_FLUSH, EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_STOP,
-        EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE,
-        PROCESSTRACE_HANDLE, PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_RAW_TIMESTAMP,
-        PROCESS_TRACE_MODE_REAL_TIME, WNODE_FLAG_TRACED_GUID,
+        EVENT_TRACE_LOGFILEW, EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING, EVENT_TRACE_PROPERTIES,
+        EVENT_TRACE_REAL_TIME_MODE, PROCESSTRACE_HANDLE, PROCESS_TRACE_MODE_EVENT_RECORD,
+        PROCESS_TRACE_MODE_RAW_TIMESTAMP, PROCESS_TRACE_MODE_REAL_TIME, WNODE_FLAG_TRACED_GUID,
     };
     use windows::Win32::System::Performance::QueryPerformanceCounter;
 
@@ -108,6 +108,7 @@ mod win_impl {
         flush_instant: Instant,
         deadline: Instant,
         target_buffers: u64,
+        expected_delivered: Option<u64>,
     }
 
     #[inline]
@@ -244,6 +245,8 @@ mod win_impl {
 
     pub struct NetThroughputCollector {
         available: bool,
+        use_explicit_flush: bool,
+        last_flush_timed_out: bool,
         session_handle: CONTROLTRACE_HANDLE,
         prop_buf: Vec<u64>,
         prop_buf_size: u32,
@@ -283,32 +286,67 @@ mod win_impl {
             let name_wide = wide_session_name();
             let (mut prop_buf, buf_size) = alloc_trace_properties(name_wide.len());
 
-            let mut session_handle = CONTROLTRACE_HANDLE { Value: 0 };
-            let start_err = unsafe {
-                let props = prop_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
-                (*props).Wnode.BufferSize = buf_size;
-                (*props).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-                (*props).Wnode.ClientContext = 1; // QueryPerformanceCounter
-                (*props).LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
-                (*props).BufferSize = 64; // 64 KB buffers
-                (*props).MinimumBuffers = 4;
-                (*props).MaximumBuffers = 16;
-                (*props).FlushTimer = 1; // Fallback periodic flush (explicit flush runs every tick)
-                (*props).LoggerNameOffset = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() as u32;
-
-                StartTraceW(&mut session_handle, PCWSTR(name_wide.as_ptr()), props)
+            let unavailable = |prop_buf, prop_buf_size, shared| Self {
+                available: false,
+                use_explicit_flush: false,
+                last_flush_timed_out: false,
+                session_handle: CONTROLTRACE_HANDLE { Value: 0 },
+                prop_buf,
+                prop_buf_size,
+                shared,
+                last_sample_at: Instant::now(),
+                last_rates: HashMap::new(),
             };
 
-            if start_err != ERROR_SUCCESS {
-                return Self {
-                    available: false,
-                    session_handle: CONTROLTRACE_HANDLE { Value: 0 },
-                    prop_buf,
-                    prop_buf_size: buf_size,
-                    shared,
-                    last_sample_at: Instant::now(),
-                    last_rates: HashMap::new(),
+            let start_with_mode =
+                |prop_buf: &mut [u64],
+                 log_file_mode: u32,
+                 min_buffers: u32,
+                 max_buffers: u32|
+                 -> (windows::Win32::Foundation::WIN32_ERROR, CONTROLTRACE_HANDLE) {
+                    prop_buf.fill(0);
+                    let mut handle = CONTROLTRACE_HANDLE { Value: 0 };
+                    let err = unsafe {
+                        let props = prop_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
+                        (*props).Wnode.BufferSize = buf_size;
+                        (*props).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+                        (*props).Wnode.ClientContext = 1; // QueryPerformanceCounter
+                        (*props).LogFileMode = log_file_mode;
+                        (*props).BufferSize = 64; // 64 KB buffers
+                        (*props).MinimumBuffers = min_buffers;
+                        (*props).MaximumBuffers = max_buffers;
+                        (*props).FlushTimer = 1; // Fallback periodic flush (explicit flush runs every tick)
+                        (*props).LoggerNameOffset =
+                            std::mem::size_of::<EVENT_TRACE_PROPERTIES>() as u32;
+
+                        StartTraceW(&mut handle, PCWSTR(name_wide.as_ptr()), props)
+                    };
+                    (err, handle)
                 };
+
+            // Use a shared buffer pool (`EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING`) so
+            // `ProcessTrace` delivers explicitly flushed buffers in <1ms instead of
+            // holding partial per-CPU buffers for the full 1s `FlushTimer` merge window
+            // (which causes alternating empty/double network process ticks at 1s refresh).
+            let (mut start_err, mut session_handle) = start_with_mode(
+                &mut prop_buf,
+                EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING,
+                8,
+                64,
+            );
+            let mut use_explicit_flush = true;
+            if start_err != ERROR_SUCCESS {
+                // Fallback for environments where shared buffering is unsupported: rely on
+                // `FlushTimer` without explicit flush stalls.
+                let (fallback_err, fallback_handle) =
+                    start_with_mode(&mut prop_buf, EVENT_TRACE_REAL_TIME_MODE, 4, 16);
+                start_err = fallback_err;
+                session_handle = fallback_handle;
+                use_explicit_flush = false;
+            }
+
+            if start_err != ERROR_SUCCESS {
+                return unavailable(prop_buf, buf_size, shared);
             }
 
             let enable_err = unsafe {
@@ -326,15 +364,7 @@ mod win_impl {
 
             if enable_err != ERROR_SUCCESS {
                 stop_session_by_name();
-                return Self {
-                    available: false,
-                    session_handle: CONTROLTRACE_HANDLE { Value: 0 },
-                    prop_buf,
-                    prop_buf_size: buf_size,
-                    shared,
-                    last_sample_at: Instant::now(),
-                    last_rates: HashMap::new(),
-                };
+                return unavailable(prop_buf, buf_size, shared);
             }
 
             // Open the real-time trace consumer synchronously so we know immediately if it works.
@@ -354,15 +384,7 @@ mod win_impl {
 
             if trace_handle.Value == INVALID_PROCESSTRACE_HANDLE_VALUE {
                 stop_session_by_name();
-                return Self {
-                    available: false,
-                    session_handle: CONTROLTRACE_HANDLE { Value: 0 },
-                    prop_buf,
-                    prop_buf_size: buf_size,
-                    shared,
-                    last_sample_at: Instant::now(),
-                    last_rates: HashMap::new(),
-                };
+                return unavailable(prop_buf, buf_size, shared);
             }
 
             let raw_trace_handle = trace_handle.Value;
@@ -388,19 +410,13 @@ mod win_impl {
                     let _ = CloseTrace(trace_handle);
                 }
                 stop_session_by_name();
-                return Self {
-                    available: false,
-                    session_handle: CONTROLTRACE_HANDLE { Value: 0 },
-                    prop_buf,
-                    prop_buf_size: buf_size,
-                    shared,
-                    last_sample_at: Instant::now(),
-                    last_rates: HashMap::new(),
-                };
+                return unavailable(prop_buf, buf_size, shared);
             }
 
             Self {
                 available: true,
+                use_explicit_flush,
+                last_flush_timed_out: false,
                 session_handle,
                 prop_buf,
                 prop_buf_size: buf_size,
@@ -417,15 +433,16 @@ mod win_impl {
         fn control_trace(
             &mut self,
             control_code: windows::Win32::System::Diagnostics::Etw::EVENT_TRACE_CONTROL,
-        ) -> Option<u32> {
+        ) -> Option<(u32, u32)> {
             self.prop_buf.fill(0);
             unsafe {
                 let props = self.prop_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
                 (*props).Wnode.BufferSize = self.prop_buf_size;
+                (*props).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
                 (*props).LoggerNameOffset = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() as u32;
                 let err = ControlTraceW(self.session_handle, PCWSTR::null(), props, control_code);
                 if err == ERROR_SUCCESS {
-                    Some((*props).BuffersWritten)
+                    Some(((*props).BuffersWritten, (*props).RealTimeBuffersLost))
                 } else {
                     None
                 }
@@ -441,6 +458,15 @@ mod win_impl {
             }
 
             let flush_instant = Instant::now();
+            if !self.use_explicit_flush {
+                return Some(PendingNetFlush {
+                    flush_instant,
+                    deadline: flush_instant,
+                    target_buffers: 0,
+                    expected_delivered: None,
+                });
+            }
+
             let flush_qpc = query_qpc();
 
             let buffers_before = {
@@ -455,14 +481,27 @@ mod win_impl {
             let written_before = self.control_trace(EVENT_TRACE_CONTROL_QUERY);
             let written_after = self.control_trace(EVENT_TRACE_CONTROL_FLUSH);
             let newly_flushed = match (written_before, written_after) {
-                (Some(b), Some(a)) => a.saturating_sub(b) as u64,
+                (Some((b, _)), Some((a, _))) => a.saturating_sub(b) as u64,
                 _ => 0,
             };
+            let expected_delivered = written_after.map(|(a, lost)| a.saturating_sub(lost) as u64);
+
+            let mut target_buffers = buffers_before.saturating_add(newly_flushed);
+            if !self.last_flush_timed_out {
+                if let Some(exp) = expected_delivered {
+                    // Also wait for any buffer flushed by `FlushTimer` right before `begin_flush`
+                    // that is still in transit to `ProcessTrace`, unless counter drift occurred.
+                    if exp.saturating_sub(buffers_before) <= 16 {
+                        target_buffers = target_buffers.max(exp);
+                    }
+                }
+            }
 
             Some(PendingNetFlush {
                 flush_instant,
                 deadline: flush_instant + FLUSH_WAIT_BUDGET,
-                target_buffers: buffers_before.saturating_add(newly_flushed),
+                target_buffers,
+                expected_delivered,
             })
         }
 
@@ -482,17 +521,20 @@ mod win_impl {
                 .map(|p| p.flush_instant)
                 .unwrap_or_else(Instant::now);
 
-            let drained = {
+            let (drained, timed_out, caught_up) = {
                 let mut state = match self.shared.state.lock() {
                     Ok(g) => g,
                     Err(poisoned) => poisoned.into_inner(),
                 };
+                let mut timed_out = false;
+                let mut caught_up = false;
                 if let Some(p) = pending {
                     while state.buffers_processed < p.target_buffers
                         && !self.shared.stopped.load(Ordering::Relaxed)
                     {
                         let now = Instant::now();
                         if now >= p.deadline {
+                            timed_out = true;
                             break;
                         }
                         let (next_state, _) = self
@@ -502,12 +544,21 @@ mod win_impl {
                             .unwrap_or_else(|e| e.into_inner());
                         state = next_state;
                     }
+                    if let Some(exp) = p.expected_delivered {
+                        caught_up = state.buffers_processed >= exp;
+                    }
                 }
                 let drained = std::mem::take(&mut state.current);
                 state.current = std::mem::take(&mut state.next);
                 state.cutoff_qpc = i64::MAX;
-                drained
+                (drained, timed_out, caught_up)
             };
+
+            if timed_out {
+                self.last_flush_timed_out = true;
+            } else if caught_up {
+                self.last_flush_timed_out = false;
+            }
 
             let elapsed = flush_instant
                 .duration_since(self.last_sample_at)
@@ -532,3 +583,269 @@ mod win_impl {
 
 #[cfg(windows)]
 pub use win_impl::{stop_session_by_name, NetThroughputCollector};
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+    use windows::core::{GUID, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Diagnostics::Etw::{
+        CloseTrace, ControlTraceW, EnableTraceEx2, EventRegister, EventUnregister, EventWrite,
+        OpenTraceW, ProcessTrace, StartTraceW, CONTROLTRACE_HANDLE,
+        EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_DATA_DESCRIPTOR, EVENT_DESCRIPTOR, EVENT_RECORD,
+        EVENT_TRACE_CONTROL_FLUSH, EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_STOP,
+        EVENT_TRACE_LOGFILEW, EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING, EVENT_TRACE_PROPERTIES,
+        EVENT_TRACE_REAL_TIME_MODE, PROCESSTRACE_HANDLE, PROCESS_TRACE_MODE_EVENT_RECORD,
+        PROCESS_TRACE_MODE_RAW_TIMESTAMP, PROCESS_TRACE_MODE_REAL_TIME, REGHANDLE,
+        WNODE_FLAG_TRACED_GUID,
+    };
+    use windows::Win32::System::Performance::QueryPerformanceCounter;
+
+    const TEST_SESSION_NAME: &str = "SpektrNetEtwUnitTest";
+    const TEST_PROVIDER_GUID: GUID = GUID::from_u128(0x9a1b2c3d_4e5f_6071_8293_a4b5c6d7e8f9);
+
+    struct TestState {
+        current_bytes: u64,
+        next_bytes: u64,
+        cutoff_qpc: i64,
+        buffers_processed: u64,
+    }
+
+    struct TestShared {
+        state: Mutex<TestState>,
+        cvar: Condvar,
+        stopped: AtomicBool,
+    }
+
+    fn qpc() -> i64 {
+        let mut v = 0i64;
+        unsafe {
+            let _ = QueryPerformanceCounter(&mut v);
+        }
+        v
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn alloc_props(n: usize) -> (Vec<u64>, u32) {
+        let total = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() + n * 2 + 64;
+        let len = total.div_ceil(8);
+        (vec![0u64; len], (len * 8) as u32)
+    }
+
+    fn stop_test_session() {
+        let w = wide(TEST_SESSION_NAME);
+        let (mut buf, sz) = alloc_props(w.len());
+        unsafe {
+            let p = buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
+            (*p).Wnode.BufferSize = sz;
+            (*p).LoggerNameOffset = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() as u32;
+            let _ = ControlTraceW(
+                CONTROLTRACE_HANDLE { Value: 0 },
+                PCWSTR(w.as_ptr()),
+                p,
+                EVENT_TRACE_CONTROL_STOP,
+            );
+        }
+    }
+
+    unsafe extern "system" fn buf_cb(lf: *mut EVENT_TRACE_LOGFILEW) -> u32 {
+        let shared = &*((*lf).Context as *const TestShared);
+        if shared.stopped.load(Ordering::Relaxed) {
+            return 0;
+        }
+        if let Ok(mut s) = shared.state.lock() {
+            s.buffers_processed = s.buffers_processed.saturating_add(1);
+            shared.cvar.notify_all();
+        }
+        1
+    }
+
+    unsafe extern "system" fn evt_cb(rec: *mut EVENT_RECORD) {
+        let r = &*rec;
+        if r.EventHeader.ProviderId != TEST_PROVIDER_GUID {
+            return;
+        }
+        if r.UserData.is_null() || r.UserDataLength < 8 {
+            return;
+        }
+        let d = std::slice::from_raw_parts(r.UserData as *const u8, 8);
+        let sz = u32::from_le_bytes([d[4], d[5], d[6], d[7]]) as u64;
+        let shared = &*(r.UserContext as *const TestShared);
+        let ts = r.EventHeader.TimeStamp;
+        if let Ok(mut s) = shared.state.lock() {
+            if ts <= s.cutoff_qpc {
+                s.current_bytes = s.current_bytes.saturating_add(sz);
+            } else {
+                s.next_bytes = s.next_bytes.saturating_add(sz);
+            }
+        }
+    }
+
+    #[test]
+    fn shared_buffer_etw_flush_delivers_every_tick() {
+        stop_test_session();
+        let shared = Arc::new(TestShared {
+            state: Mutex::new(TestState {
+                current_bytes: 0,
+                next_bytes: 0,
+                cutoff_qpc: i64::MAX,
+                buffers_processed: 0,
+            }),
+            cvar: Condvar::new(),
+            stopped: AtomicBool::new(false),
+        });
+
+        let w = wide(TEST_SESSION_NAME);
+        let (mut prop_buf, buf_sz) = alloc_props(w.len());
+        let mut h = CONTROLTRACE_HANDLE { Value: 0 };
+        let err = unsafe {
+            let p = prop_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
+            (*p).Wnode.BufferSize = buf_sz;
+            (*p).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+            (*p).Wnode.ClientContext = 1;
+            (*p).LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING;
+            (*p).BufferSize = 64;
+            (*p).MinimumBuffers = 8;
+            (*p).MaximumBuffers = 64;
+            (*p).FlushTimer = 1;
+            (*p).LoggerNameOffset = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() as u32;
+            StartTraceW(&mut h, PCWSTR(w.as_ptr()), p)
+        };
+        if err != ERROR_SUCCESS {
+            // Unprivileged test environments cannot start real-time ETW sessions.
+            return;
+        }
+        let en = unsafe {
+            EnableTraceEx2(
+                h,
+                &TEST_PROVIDER_GUID,
+                EVENT_CONTROL_CODE_ENABLE_PROVIDER.0,
+                5,
+                0x30,
+                0,
+                0,
+                None,
+            )
+        };
+        if en != ERROR_SUCCESS {
+            stop_test_session();
+            return;
+        }
+
+        let mut open_w = wide(TEST_SESSION_NAME);
+        let shared_t = Arc::clone(&shared);
+        let th = unsafe {
+            let mut lf: EVENT_TRACE_LOGFILEW = std::mem::zeroed();
+            lf.LoggerName = PWSTR(open_w.as_mut_ptr());
+            lf.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME
+                | PROCESS_TRACE_MODE_EVENT_RECORD
+                | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
+            lf.BufferCallback = Some(buf_cb);
+            lf.Anonymous2.EventRecordCallback = Some(evt_cb);
+            lf.Context = Arc::as_ptr(&shared_t) as *mut c_void;
+            OpenTraceW(&mut lf)
+        };
+        let raw_th = th.Value;
+        let etw_thread = std::thread::spawn(move || {
+            let _keep = shared_t;
+            let hs = [PROCESSTRACE_HANDLE { Value: raw_th }];
+            unsafe {
+                let _ = ProcessTrace(&hs, None, None);
+                let _ = CloseTrace(PROCESSTRACE_HANDLE { Value: raw_th });
+            }
+        });
+
+        let mut reg = REGHANDLE::default();
+        let reg_err = unsafe { EventRegister(&TEST_PROVIDER_GUID, None, None, &mut reg) };
+        assert_eq!(reg_err, 0, "EventRegister failed");
+
+        let desc = EVENT_DESCRIPTOR {
+            Id: 10,
+            Version: 0,
+            Channel: 0,
+            Level: 4,
+            Opcode: 0,
+            Task: 0,
+            Keyword: 0x10,
+        };
+        let payload: [u8; 8] = [1, 0, 0, 0, 0, 2, 0, 0]; // pid=1, size=512
+        let data_desc = EVENT_DATA_DESCRIPTOR {
+            Ptr: payload.as_ptr() as u64,
+            Size: 8,
+            Anonymous: Default::default(),
+        };
+
+        let mut ctl = |code| -> Option<(u32, u32)> {
+            prop_buf.fill(0);
+            unsafe {
+                let p = prop_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
+                (*p).Wnode.BufferSize = buf_sz;
+                (*p).Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+                (*p).LoggerNameOffset = std::mem::size_of::<EVENT_TRACE_PROPERTIES>() as u32;
+                let e = ControlTraceW(h, PCWSTR::null(), p, code);
+                if e == ERROR_SUCCESS {
+                    Some(((*p).BuffersWritten, (*p).RealTimeBuffersLost))
+                } else {
+                    None
+                }
+            }
+        };
+
+        // Emit events and explicitly flush across 4 consecutive sub-1s ticks;
+        // every single tick must receive its flushed bytes without alternating zeroes.
+        for tick in 1..=4 {
+            for _ in 0..3 {
+                unsafe {
+                    let _ = EventWrite(reg, &desc, Some(&[data_desc]));
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            let t0 = Instant::now();
+            let fq = qpc();
+            let b_before = {
+                let mut s = shared.state.lock().unwrap();
+                s.cutoff_qpc = fq;
+                s.buffers_processed
+            };
+            let wb = ctl(EVENT_TRACE_CONTROL_QUERY).map(|(w, _)| w).unwrap_or(0);
+            let (wa, la) = ctl(EVENT_TRACE_CONTROL_FLUSH).unwrap_or((wb, 0));
+            let target = b_before
+                .saturating_add(wa.saturating_sub(wb) as u64)
+                .max(wa.saturating_sub(la) as u64);
+
+            let deadline = t0 + Duration::from_millis(100);
+            let mut s = shared.state.lock().unwrap();
+            while s.buffers_processed < target {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (ns, _) = shared.cvar.wait_timeout(s, deadline - now).unwrap();
+                s = ns;
+            }
+            let drained = s.current_bytes;
+            s.current_bytes = s.next_bytes;
+            s.next_bytes = 0;
+            s.cutoff_qpc = i64::MAX;
+            drop(s);
+
+            assert!(
+                drained > 0,
+                "tick {tick} returned 0 bytes despite active events and explicit ETW flush"
+            );
+        }
+
+        unsafe {
+            let _ = EventUnregister(reg);
+        }
+        shared.stopped.store(true, Ordering::Relaxed);
+        stop_test_session();
+        let _ = etw_thread.join();
+    }
+}
